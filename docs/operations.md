@@ -239,7 +239,7 @@ Players can only join when their client version matches the server. To upgrade t
 server, run this from `infra/` on your local machine:
 
 ```bash
-scripts/upgrade-minecraft-version.sh 26.3
+scripts/upgrade-minecraft-version.sh 26.4
 ```
 
 The script:
