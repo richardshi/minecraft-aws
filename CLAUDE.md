@@ -54,10 +54,16 @@ so `cdk synth`/`diff`/`deploy` type-check first.
 
 ## Architecture
 
-Two CDK stack files exist in `infra/lib/`; only one is real:
+Three CDK stack files exist in `infra/lib/`; two are real:
 
 - `minecraft-stack.ts` - the actual stack, instantiated in `bin/minecraft.ts` as
   `MinecraftStack`. All work happens here.
+- `minecraft-wake-stack.ts` - `MinecraftWakeStack`, optional DNS-triggered
+  auto-start. Instantiated in `bin/minecraft.ts` only when `dnsHostname` and
+  `hostedZoneId` are set and `autoStartOnDnsLookup` is true. It always lives in
+  **us-east-1**, because Route 53 only sends query logs there. It finds the instance
+  by the `minecraft:wake-target` tag (`WAKE_TARGET_TAG_KEY`), not by a cross-stack
+  reference. Keep its Lambda start-only and tag-scoped.
 - `infra-stack.ts` - leftover `cdk init` boilerplate (`InfraStack`), not imported
   or deployed anywhere. `test/infra.test.ts` is its matching stub, fully commented
   out. Ignore both unless explicitly asked to clean them up.
@@ -65,7 +71,7 @@ Two CDK stack files exist in `infra/lib/`; only one is real:
 `MinecraftStack` (`infra/lib/minecraft-stack.ts`) is organized as one linear
 constructor with commented `// Task N` sections; when extending it, follow that
 section grouping (VPC/SG, EBS+S3, IAM, bootstrap asset, CloudWatch/budget, EIP+DNS,
-EC2 instance+outputs) rather than scattering new resources.
+EC2 instance, wake link, outputs) rather than scattering new resources.
 
 Key design points that shape how changes should be made:
 
@@ -96,6 +102,18 @@ Key design points that shape how changes should be made:
   backups (beyond `backupRetentionCount`) pruned - so a failed/unverified upload
   never causes data loss. `backup.sh` uses `flock` to prevent overlapping runs and
   a bash `EXIT` trap to unconditionally send `save-on`, even on failure.
+- **Idle shutdown is OS-initiated**: `idle-check.sh` (every minute via
+  `minecraft-idle.timer`) asks `mc-player-count` how many players are online. It uses
+  Server List Ping, not TCP connection counts, because port scanners would look like
+  players. After `idleShutdownMinutes` with nobody online it runs a final backup and
+  then `systemctl poweroff`. `instanceInitiatedShutdownBehavior=stop` makes that an
+  EC2 stop, so the instance role needs no EC2 permissions. Don't give it any.
+- **The wake link is a public, token-gated Lambda function URL** (Task 13; code in
+  `infra/lambda/wake-link/index.py`, deployed with `Code.fromAsset`). The token lives
+  only in the operator-created SSM SecureString `/minecraft/wake-link-token`. Never put
+  it in source, config, or Lambda env vars. GET must stay read-only, because chat
+  link previews issue GETs; only POST may call `StartInstances`. Its role is
+  start-only, scoped to this one instance ARN.
 - **Bootstrap is idempotent and safe to re-run**: `install.sh` re-run via SSM
   (documented in `docs/operations.md`) skips already-done steps (existing user,
   formatted filesystem, downloaded jar) and never overwrites operator-modified
@@ -110,7 +128,12 @@ Key design points that shape how changes should be made:
   against synthesized CloudFormation from `MinecraftStack` (security group rules,
   IAM policy scoping, resource properties, etc.). Use `makeStack(overrides)` helper
   to build a `Template` with a partial `ServerConfig` override.
-- `infra/test/backup.bats` and `infra/test/restore.bats` - bats tests for the
-  instance-side backup/restore scripts in isolation. `npm run test:shell` runs both;
+- `infra/test/minecraft-wake-stack.test.ts` - the same style of assertions for
+  `MinecraftWakeStack`.
+- `infra/test/*.bats` - bats tests for the instance-side scripts in isolation:
+  backup, restore, storage, `idle-check.sh`, `mc-player-count.py` (against a fake
+  SLP server), and the wake-link Lambda (`wake-link.bats`, against a fake boto3; it
+  runs python with `-B` so no `__pycache__` ends up in the deployed Lambda
+  directory). `npm run test:shell` runs them all;
   they mock `aws`, `systemctl`, and filesystem interactions so no real AWS access or
   running Minecraft server is needed.

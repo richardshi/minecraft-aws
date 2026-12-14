@@ -43,6 +43,10 @@ aws cloudformation describe-stacks \
 
 ## Starting the Server
 
+Players can start the server themselves with the [wake link](#wake-link). If DNS wake
+is enabled, refreshing their multiplayer server list also starts it. To start it
+manually:
+
 ```bash
 # Start the EC2 instance
 aws ec2 start-instances --instance-ids <InstanceId>
@@ -66,7 +70,8 @@ The Minecraft connection address is: `<ElasticIpAddress>:25565`
 
 ## Stopping the Server
 
-Before stopping the EC2 instance, the systemd unit's `ExecStop` sends `save-all flush`
+With idle shutdown enabled (the default), the instance stops itself 10 minutes after the
+last player leaves, so manual stops are optional. Before stopping the EC2 instance, the systemd unit's `ExecStop` sends `save-all flush`
 then `stop` to the Minecraft server via the FIFO console, and waits up to 90 seconds
 for a clean exit. The world is saved before the instance powers off.
 
@@ -121,6 +126,7 @@ findmnt /opt/minecraft                     # Must show the EBS volume UUID mount
 systemctl status minecraft.service         # Must show: active (running)
 systemctl status amazon-cloudwatch-agent   # Must show: active (running)
 systemctl status minecraft-backup.timer    # Must show: active (waiting)
+systemctl status minecraft-idle.timer      # Must show: active (waiting)
 tail -20 /var/log/minecraft/server.log     # Must show server startup messages
 ```
 
@@ -128,6 +134,140 @@ If the bootstrap marker is missing, check the user-data log:
 
 ```bash
 cat /var/log/user-data.log
+```
+
+---
+
+## Idle Shutdown and Auto-Start
+
+### Idle shutdown
+
+Every minute, `minecraft-idle.timer` checks how many players are online. After
+`idleShutdownMinutes` (default 10, set in `infra/config/server-config.ts`) with nobody
+online, the instance takes one final backup to S3 and then stops. Every boot starts a
+fresh 10-minute grace period.
+
+Idle shutdown never acts while `minecraft.service` is stopped (for example during
+`restore.sh`). For any other maintenance where the server must stay up with nobody
+online, pause it explicitly:
+
+```bash
+# Pause idle shutdown (survives reboots - it lives on the data volume)
+sudo touch /opt/minecraft/.no-idle-shutdown
+
+# Resume
+sudo rm /opt/minecraft/.no-idle-shutdown
+
+# Or stop the timer until the next boot
+sudo systemctl stop minecraft-idle.timer
+```
+
+> Remember to remove `.no-idle-shutdown` when you're done. While it exists, the
+> instance runs until it is stopped by hand.
+
+Check what it's doing:
+
+```bash
+systemctl list-timers minecraft-idle.timer
+tail -f /var/log/minecraft/idle.log     # IDLE_SHUTDOWN lines mark auto-stops
+mc-player-count                         # current players online, as idle-check sees it
+```
+
+### Wake link
+
+A secret HTTPS link that shows the server's status and has a **Start server** button.
+No domain is needed. It's part of `MinecraftStack` (`wakeLinkEnabled`, on by default).
+
+**One-time setup (operator, after review):**
+
+```bash
+# 1. Create the token (128-bit random hex). Never commit it.
+aws ssm put-parameter --name /minecraft/wake-link-token \
+  --type SecureString --value "$(openssl rand -hex 16)" \
+  --profile <your-profile> --region us-west-2
+
+# 2. Get the link's base URL from the stack outputs
+aws cloudformation describe-stacks --stack-name MinecraftStack \
+  --query 'Stacks[0].Outputs[?OutputKey==`WakeLinkUrl`].OutputValue' \
+  --output text --profile <your-profile> --region us-west-2
+
+# 3. Read the token back to build the link: <WakeLinkUrl>?key=<token>
+aws ssm get-parameter --name /minecraft/wake-link-token --with-decryption \
+  --query Parameter.Value --output text --profile <your-profile> --region us-west-2
+```
+
+The order doesn't matter: until the parameter exists, the link answers 403 to everyone.
+
+**Player instructions:**
+
+1. Open the link (bookmark it).
+2. If it says **Server is asleep**, press **Start server**.
+3. Wait about 2 minutes. Use **Check again** until it says **Server is online**, then
+   join by IP as usual.
+
+Opening the link only shows status. It starts nothing until someone presses the button,
+so pasting it in Discord or another chat won't wake the server.
+
+**Rotate the token** (for example, if the link was shared too widely):
+
+```bash
+aws ssm put-parameter --name /minecraft/wake-link-token --overwrite \
+  --type SecureString --value "$(openssl rand -hex 16)" \
+  --profile <your-profile> --region us-west-2
+```
+
+The old link stops working within 5 minutes. No redeploy is needed.
+
+**Check what it's doing:**
+
+```bash
+# WAKE_LINK_START = started; WAKE_LINK_SKIPPED = already up; WAKE_LINK_DENIED = bad key
+aws logs tail "$(aws cloudformation describe-stack-resources --stack-name MinecraftStack \
+  --query "StackResources[?starts_with(LogicalResourceId, 'WakeLinkLogGroup')].PhysicalResourceId" \
+  --output text)" --follow --region us-west-2
+```
+
+To turn the wake link off entirely, set `wakeLinkEnabled: false` and redeploy.
+
+### DNS wake (auto-start, optional, needs a domain)
+
+When `dnsHostname` and `hostedZoneId` are set and `autoStartOnDnsLookup` is `true`,
+`cdk synth` also produces `MinecraftWakeStack` in **us-east-1**. Any DNS lookup of the
+hostname then starts the stopped instance. The Minecraft client does such a lookup
+every time it refreshes the server list.
+
+**Player instructions:**
+
+1. Add the server by **hostname** (e.g. `mc.example.com`), not by IP. Connecting by IP
+   still works, but does not wake the server.
+2. If the server shows as offline, it's starting. Wait about 2 minutes and refresh
+   again.
+3. Join once it shows as online.
+
+**One-time setup (operator, after review):**
+
+```bash
+cd infra
+# CDK must be bootstrapped in us-east-1 as well as the main region
+npx cdk bootstrap aws://<account-id>/us-east-1 --profile <your-profile>
+
+npx cdk diff MinecraftWakeStack --profile <your-profile>
+npx cdk deploy MinecraftWakeStack --profile <your-profile>
+```
+
+Deploy the wake stack with plain `cdk deploy`, not `npm run deploy:all`. That wrapper
+is built for `MinecraftStack`: it checks the Elastic IP output and writes
+`minecraft-outputs.json`. The wake stack doesn't need redeploying when the instance is
+replaced, because it finds the instance by tag.
+
+The hosted zone must not already have a query logging configuration (Route 53 allows
+one per zone). If it does, the deploy fails and rolls back cleanly.
+
+**Check what it's doing:**
+
+```bash
+# WAKE_TRIGGERED = started the instance; WAKE_SKIPPED = already running/starting, etc.
+aws logs tail /minecraft/wake --follow --region us-east-1
 ```
 
 ---
@@ -192,6 +332,9 @@ tail -f /var/log/minecraft/server.log
 # Backup log
 tail -f /var/log/minecraft/backup.log
 
+# Idle-shutdown log
+tail -f /var/log/minecraft/idle.log
+
 # User-data bootstrap log
 cat /var/log/user-data.log
 ```
@@ -204,6 +347,12 @@ aws logs tail /minecraft/server --follow --region us-west-2
 
 # Tail backup logs
 aws logs tail /minecraft/backup --follow --region us-west-2
+
+# Idle-shutdown log (stream <instance-id>-idle in /minecraft/server)
+aws logs tail /minecraft/server --log-stream-name-prefix i- --filter-pattern IDLE_SHUTDOWN --region us-west-2
+
+# DNS wake decisions (us-east-1)
+aws logs tail /minecraft/wake --follow --region us-east-1
 
 # Search for backup failures in the last 24 hours
 aws logs filter-log-events \
@@ -305,6 +454,10 @@ echo "${ASSET_HASH}  /tmp/bootstrap.zip" | sha256sum --check
 unzip -q /tmp/bootstrap.zip -d /tmp/bootstrap
 sudo /tmp/bootstrap/install.sh
 ```
+
+> `install.sh` rewrites `/opt/minecraft/minecraft-env` from its environment. Export
+> `IDLE_SHUTDOWN_MINUTES` (e.g. `10`) along with the other bootstrap variables before
+> re-running it. If it's missing, idle shutdown is written as `0` (disabled).
 
 ### Option B: Replace the EC2 Instance
 

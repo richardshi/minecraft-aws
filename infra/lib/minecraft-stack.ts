@@ -15,6 +15,12 @@ import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { ServerConfig } from '../config/server-config.js';
 
+/** SSM SecureString parameter holding the wake link's shared secret (operator-created). */
+export const WAKE_LINK_TOKEN_PARAMETER = '/minecraft/wake-link-token';
+
+/** Tag on the EC2 instance that the DNS wake Lambda looks up and is scoped to. */
+export const WAKE_TARGET_TAG_KEY = 'minecraft:wake-target';
+
 export interface MinecraftStackProps extends cdk.StackProps {
   serverConfig: ServerConfig;
 }
@@ -312,7 +318,10 @@ export class MinecraftStack extends cdk.Stack {
         zone: hostedZone,
         recordName: config.dnsHostname,
         target: route53.RecordTarget.fromIpAddresses(eip.ref),
-        ttl: Duration.minutes(5),
+        // Short TTL so resolvers re-ask Route 53 often: DNS-triggered
+        // auto-start (MinecraftWakeStack) only sees lookups that reach
+        // Route 53's query log, not ones answered from a resolver cache.
+        ttl: Duration.seconds(60),
         comment: 'Minecraft server Elastic IP',
       });
     }
@@ -339,6 +348,7 @@ export class MinecraftStack extends cdk.Stack {
       `export JAVA_XMX="${config.javaMemoryXmx}"`,
       `export BACKUP_BUCKET="${backupBucket.bucketName}"`,
       `export BACKUP_RETENTION="${config.backupRetentionCount}"`,
+      `export IDLE_SHUTDOWN_MINUTES="${config.idleShutdownMinutes}"`,
       `export AWS_DEFAULT_REGION="${this.region}"`,
       // Volume ID is not known until synth time - use CloudFormation Ref via token
       `export EBS_VOLUME_ID="${dataVolume.volumeId}"`,
@@ -383,8 +393,15 @@ export class MinecraftStack extends cdk.Stack {
 
     // instanceInitiatedShutdownBehavior: stop - OS shutdown/reboot stops the
     // instance rather than terminating it. Protects against accidental data loss.
+    // This is also what makes idle shutdown (idle-check.sh -> systemctl
+    // poweroff) stop the instance instead of terminating it.
     const cfnInstance = instance.node.defaultChild as ec2.CfnInstance;
     cfnInstance.instanceInitiatedShutdownBehavior = 'stop';
+
+    // DNS-triggered auto-start (MinecraftWakeStack, us-east-1) finds the
+    // instance by this tag, and its StartInstances permission is conditioned
+    // on it - so instance replacement needs no change to the wake stack.
+    Tags.of(instance).add(WAKE_TARGET_TAG_KEY, this.stackName);
 
     const volumeAttachmentHandler = new lambda.Function(this, 'VolumeAttachmentHandler', {
       runtime: lambda.Runtime.PYTHON_3_12,
@@ -588,6 +605,76 @@ def handler(event, context):
     });
 
     // =========================================================================
+    // Task 13 - Wake link (start the server from a secret HTTPS link)
+    // =========================================================================
+
+    // A public Lambda function URL. The secret is not in source or in the
+    // template: the function reads it at runtime from an operator-created SSM
+    // SecureString parameter, and refuses every request until it exists.
+    // GET only shows status; only POST (the page's "Start server" button)
+    // starts the instance, so chat-app link previews can't wake the server.
+    let wakeLinkUrl: lambda.FunctionUrl | undefined;
+    if (config.wakeLinkEnabled) {
+      const wakeLinkLogGroup = new logs.LogGroup(this, 'WakeLinkLogGroup', {
+        retention: logs.RetentionDays.ONE_MONTH,
+        removalPolicy: RemovalPolicy.DESTROY,
+      });
+
+      const wakeLinkFunction = new lambda.Function(this, 'WakeLinkFunction', {
+        runtime: lambda.Runtime.PYTHON_3_12,
+        handler: 'index.handler',
+        code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/wake-link'), {
+          exclude: ['__pycache__', '*.pyc'],
+        }),
+        timeout: Duration.seconds(10),
+        memorySize: 128,
+        logGroup: wakeLinkLogGroup,
+        description: 'Wake link: shows Minecraft server status and starts the stopped instance',
+        environment: {
+          INSTANCE_ID: instance.instanceId,
+          SERVER_ADDRESS: config.dnsHostname && config.hostedZoneId ? config.dnsHostname : eip.ref,
+          SERVER_PORT: String(config.minecraftPort),
+          TOKEN_PARAMETER: WAKE_LINK_TOKEN_PARAMETER,
+          IDLE_MINUTES: String(config.idleShutdownMinutes),
+        },
+      });
+
+      // Start-only, and only this instance. No stop/terminate/volume actions.
+      wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'DescribeInstances',
+        effect: iam.Effect.ALLOW,
+        actions: ['ec2:DescribeInstances'],
+        resources: ['*'], // DescribeInstances does not support resource-level scoping
+      }));
+      wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'StartMinecraftInstance',
+        effect: iam.Effect.ALLOW,
+        actions: ['ec2:StartInstances'],
+        resources: [this.formatArn({
+          service: 'ec2',
+          resource: 'instance',
+          resourceName: instance.instanceId,
+        })],
+      }));
+      // SecureString with the AWS-managed aws/ssm key: its key policy already
+      // allows decryption through SSM for principals in the account.
+      wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'ReadWakeLinkToken',
+        effect: iam.Effect.ALLOW,
+        actions: ['ssm:GetParameter'],
+        resources: [this.formatArn({
+          service: 'ssm',
+          resource: 'parameter',
+          resourceName: WAKE_LINK_TOKEN_PARAMETER.replace(/^\//, ''),
+        })],
+      }));
+
+      wakeLinkUrl = wakeLinkFunction.addFunctionUrl({
+        authType: lambda.FunctionUrlAuthType.NONE,
+      });
+    }
+
+    // =========================================================================
     // Stack outputs
     // =========================================================================
 
@@ -632,6 +719,15 @@ def handler(event, context):
       value: backupLogGroup.logGroupName,
       description: 'CloudWatch log group for Minecraft backup logs',
     });
+
+    if (wakeLinkUrl) {
+      new CfnOutput(this, 'WakeLinkUrl', {
+        value: wakeLinkUrl.url,
+        description:
+          `Wake link base URL. Share as <url>?key=<token>, where the token is the ` +
+          `SSM SecureString ${WAKE_LINK_TOKEN_PARAMETER}`,
+      });
+    }
 
     // DNS output only when configured
     if (config.dnsHostname && config.hostedZoneId) {

@@ -22,9 +22,12 @@ the system must do and what constraints it must satisfy.
 - Whitelist entries are managed via Minecraft server console commands - no file editing
   or server restart required. See [operations.md](operations.md).
 
-### 2. Manual Server Start and Stop
+### 2. Server Start and Stop
 
-- The EC2 instance is started and stopped manually via the AWS Console or AWS CLI.
+- The EC2 instance can always be started and stopped manually via the AWS Console or
+  AWS CLI. It also stops itself when idle (requirement 4). Players can start it with
+  the wake link (requirement 6) or, when a domain is configured, by a DNS lookup of
+  its hostname (requirement 5).
 - Minecraft starts automatically when the EC2 instance starts (via systemd).
 - Before the instance stops, Minecraft saves the world and shuts down gracefully
   (via `ExecStop` in the systemd unit).
@@ -58,6 +61,68 @@ the system must do and what constraints it must satisfy.
 - A documented restore procedure and restore script are provided.
   See [backup-and-restore.md](backup-and-restore.md).
 
+### 4. Idle Auto-Shutdown
+
+- Every minute, `minecraft-idle.timer` runs `idle-check.sh`, which asks the local
+  server how many players are online using the Server List Ping protocol
+  (`mc-player-count`). Counting TCP connections is avoided because internet scanners
+  probing port 25565 would look like players.
+- After `idleShutdownMinutes` (default 10) with no players online, it runs one final
+  backup (`minecraft-backup.service`, best effort) and then `systemctl poweroff`.
+  `instanceInitiatedShutdownBehavior=stop` makes that an EC2 *stop*, and `ExecStop`
+  saves the world on the way down.
+- The idle clock restarts on every boot, so a freshly started server always gets the
+  full grace period.
+- Idle shutdown never acts while `minecraft.service` is inactive (e.g. during
+  `restore.sh` or other maintenance), or while `/opt/minecraft/.no-idle-shutdown`
+  exists.
+- A failed player-count query counts as zero players, so a hung server does not keep
+  the instance running.
+- `idleShutdownMinutes: 0` disables the feature.
+- The instance role gains no new permissions: the stop is initiated from inside the OS.
+
+### 5. DNS-Triggered Auto-Start
+
+- When `dnsHostname` and `hostedZoneId` are set and `autoStartOnDnsLookup` is `true`
+  (the default), a second stack, `MinecraftWakeStack`, is deployed in **us-east-1**.
+  Route 53 only delivers query logs to us-east-1.
+- Route 53 query logging for the hosted zone feeds a Lambda through a CloudWatch Logs
+  subscription. When a query for `dnsHostname`, or a name under it such as the
+  client's `_minecraft._tcp.` SRV lookup, arrives and the instance is `stopped`, the
+  Lambda calls `ec2:StartInstances`.
+- The Minecraft client resolves the hostname whenever it refreshes the multiplayer
+  server list, so refreshing the list wakes the server. Startup takes about 1-2
+  minutes (instance boot plus JVM and world load), after which a second refresh shows
+  the server online.
+- The A record TTL is 60 seconds, so resolver caches expire quickly and lookups reach
+  Route 53's query log.
+- **Not whitelist-gated.** A server-list ping carries no player identity, so any
+  lookup of the hostname can start the instance. The whitelist still controls who can
+  join. Unwanted starts are bounded by idle shutdown (about 10 minutes plus boot
+  time each).
+- The wake Lambda can only start instances that carry the
+  `minecraft:wake-target=<MinecraftStack name>` tag. It cannot stop or terminate
+  them or move volumes.
+- Players must add the server by hostname. Connecting by IP still works, but does not
+  wake a stopped server.
+
+### 6. Wake Link
+
+- With `wakeLinkEnabled: true` (the default), `MinecraftStack` deploys a Lambda behind
+  a public **function URL**. No domain is needed.
+- Every request must carry `?key=<token>`. The token is the SSM SecureString parameter
+  `/minecraft/wake-link-token`, created by the operator. It never appears in source,
+  config, or the CloudFormation template. Until the parameter exists, or if the token
+  is shorter than 16 characters, every request gets a 403.
+- `GET` shows the server's status: asleep, starting, almost ready (instance up,
+  Minecraft still loading), online with the player count, or shutting down. It **never
+  starts the server**, because chat apps fetch pasted links to build previews.
+- `POST`, sent by the page's **Start server** button, starts the instance only if it is
+  `stopped`, then redirects back to the status page (303).
+- The Lambda can only describe instances, start this one instance, and read the token
+  parameter.
+- Players open the link, press **Start server**, and join by IP about 2 minutes later.
+
 ---
 
 ## Infrastructure Requirements
@@ -72,6 +137,9 @@ the system must do and what constraints it must satisfy.
 | Elastic IP | Static public IPv4, `RemovalPolicy.RETAIN` |
 | CloudWatch log groups | `/minecraft/server` and `/minecraft/backup`, 30-day retention |
 | CloudWatch alarms | CPU > 90% (15 min), backup failure metric filter |
+| Idle shutdown | systemd timer, every minute; stops the instance after `idleShutdownMinutes` with no players |
+| Wake link | Lambda function URL (public, token-gated) -> `ec2:StartInstances` on this instance only |
+| DNS wake (optional) | `MinecraftWakeStack` in us-east-1: Route 53 query log -> Lambda -> `ec2:StartInstances` (tag-scoped) |
 | AWS Budget | Monthly threshold with email alert |
 | CDK location | `infra/` subdirectory |
 | Stack termination protection | Enabled |
@@ -87,6 +155,9 @@ All tunable parameters are defined in `infra/config/server-config.ts`:
 - EBS volume size
 - Java memory allocation (`-Xms`, `-Xmx`)
 - Backup retention count
+- Idle shutdown minutes (`idleShutdownMinutes`, 0 disables)
+- Wake link toggle (`wakeLinkEnabled`)
+- DNS-triggered auto-start toggle (`autoStartOnDnsLookup`)
 - Log retention days
 - Monthly budget threshold (`monthlyBudgetUsd`). The alert email itself is
   *not* part of this file or any local config - see "Budget Alert Email" below
@@ -120,7 +191,8 @@ redeploy - no code change is needed.
 - `cdk deploy` is never run without operator review and approval.
 - No AWS write operations are performed by the planning or implementation process.
 - AWS credentials, secrets, world files, and player data are never stored in Git.
-- The EC2 instance role has no administrator permissions and no EC2 attachment actions.
+- The EC2 instance role has no administrator permissions and no EC2 attachment or
+  start/stop actions.
 - Deletion-sensitive resources (EBS volume, S3 bucket, Elastic IP) use `RemovalPolicy.RETAIN`.
 - The `minecraftEulaAccepted` flag defaults to `false` in the repository. It must be set
   to `true` locally only after the operator reads and accepts the Minecraft EULA.
@@ -135,7 +207,8 @@ redeploy - no code change is needed.
   type is appropriate for this scale.
 - No load balancer, ECS, EKS, GameLift, or multiple EC2 instances are used.
 - DNS is optional. If `dnsHostname` and `hostedZoneId` are both set in config, a
-  Route 53 A record is created. Otherwise, players connect by IP address.
+  Route 53 A record is created (and, by default, DNS-triggered auto-start).
+  Otherwise, players connect by IP address and the server must be started manually.
 - The public IPv4 address is stable (Elastic IP) but costs $0.005/hr at all times,
   including while the instance is stopped.
 
@@ -143,8 +216,7 @@ redeploy - no code change is needed.
 
 ## Out of Scope (Version 1)
 
-- Automatic EC2 instance start/stop scheduling
-- Player activity monitoring or auto-shutdown on idle
+- Time-based (cron) EC2 instance start/stop scheduling
 - Minecraft mod support or mod management
 - Multiple server instances or server switching
 - Web-based administration panel

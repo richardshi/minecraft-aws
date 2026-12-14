@@ -183,7 +183,7 @@ mkdir -p "${LOG_DIR}"
 # MINECRAFT_USER) would then fail with "Permission denied" on every future
 # run, since only the initial mkdir/chown below runs once, before these
 # files exist otherwise.
-touch "${LOG_DIR}/server.log" "${LOG_DIR}/backup.log"
+touch "${LOG_DIR}/server.log" "${LOG_DIR}/backup.log" "${LOG_DIR}/idle.log"
 
 chown -R "${MINECRAFT_USER}:${MINECRAFT_USER}" "${MINECRAFT_DIR}" "${LOG_DIR}"
 
@@ -304,19 +304,22 @@ JAVA_XMX=${JAVA_XMX}
 BACKUP_BUCKET=${BACKUP_BUCKET}
 BACKUP_RETENTION=${BACKUP_RETENTION}
 AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION}
+IDLE_SHUTDOWN_MINUTES=${IDLE_SHUTDOWN_MINUTES:-0}
 EOF
 chown root:root "${ENV_FILE}"
 chmod 640 "${ENV_FILE}"
 
 # ---- Install scripts to /usr/local/bin --------------------------------------
 log "Installing scripts to /usr/local/bin/..."
-for script in start-minecraft.sh backup.sh restore.sh find-ebs-device.sh; do
+for script in start-minecraft.sh backup.sh restore.sh find-ebs-device.sh idle-check.sh; do
   install -o root -g root -m 0755 "${SCRIPT_DIR}/${script}" "/usr/local/bin/${script}"
 done
+install -o root -g root -m 0755 "${SCRIPT_DIR}/mc-player-count.py" /usr/local/bin/mc-player-count
 
 # ---- Install systemd units --------------------------------------------------
 log "Installing systemd unit files..."
-for unit in minecraft.service minecraft-backup.service minecraft-backup.timer; do
+for unit in minecraft.service minecraft-backup.service minecraft-backup.timer \
+            minecraft-idle.service minecraft-idle.timer; do
   install -o root -g root -m 0644 "${SCRIPT_DIR}/${unit}" "/etc/systemd/system/${unit}"
 done
 
@@ -340,9 +343,12 @@ amazon-cloudwatch-agent-ctl \
   -s
 
 # ---- Enable and start Minecraft service + backup timer ----------------------
-log "Enabling minecraft.service and minecraft-backup.timer..."
+log "Enabling minecraft.service, minecraft-backup.timer and minecraft-idle.timer..."
 systemctl enable minecraft.service
 systemctl enable --now minecraft-backup.timer
+# Idle shutdown: idle-check.sh is a no-op when IDLE_SHUTDOWN_MINUTES=0, so the
+# timer is always enabled and the env file alone decides whether it acts.
+systemctl enable --now minecraft-idle.timer
 
 # Start Minecraft (only if not already running)
 if ! systemctl is-active --quiet minecraft.service; then
@@ -366,3 +372,4 @@ log "  findmnt ${MINECRAFT_DIR}"
 log "  systemctl status minecraft.service"
 log "  systemctl status amazon-cloudwatch-agent.service"
 log "  systemctl status minecraft-backup.timer"
+log "  systemctl status minecraft-idle.timer"

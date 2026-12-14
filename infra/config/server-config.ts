@@ -41,6 +41,30 @@ export interface ServerConfig {
   backupRetentionCount: number;
 
   /**
+   * Stop the EC2 instance after this many minutes with no players online
+   * (a final backup is taken first). 0 disables idle shutdown.
+   */
+  idleShutdownMinutes: number;
+
+  /**
+   * Deploy the wake link: a public Lambda function URL that shows server
+   * status and starts the stopped instance when a player presses "Start".
+   * Requests must carry ?key=<token>, where the token is the SSM SecureString
+   * parameter /minecraft/wake-link-token (created by the operator - never in
+   * source). Until that parameter exists, every request is refused.
+   */
+  wakeLinkEnabled: boolean;
+
+  /**
+   * Start the stopped instance when someone looks up dnsHostname (e.g. a
+   * player refreshing the multiplayer server list). Uses Route 53 query
+   * logging, so it only takes effect when dnsHostname and hostedZoneId are
+   * both set. Deploys a second small stack in us-east-1. Not limited to
+   * whitelisted players - see docs/requirements.md.
+   */
+  autoStartOnDnsLookup: boolean;
+
+  /**
    * Must be set to true to deploy. Only change this after reading and accepting
    * the Minecraft EULA at https://aka.ms/MinecraftEULA.
    * Never commit this as true.
@@ -83,6 +107,9 @@ export const defaultConfig: ServerConfig = {
   javaMemoryXms: '2G',
   javaMemoryXmx: '2G',
   backupRetentionCount: 5,
+  idleShutdownMinutes: 10,
+  wakeLinkEnabled: true,
+  autoStartOnDnsLookup: true,
 
   // EULA: false is the safe repository default.
   // Enable only at deploy time via CDK_MINECRAFT_EULA_ACCEPTED=true

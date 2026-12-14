@@ -1,6 +1,6 @@
 import * as cdk from 'aws-cdk-lib/core';
 import { Template, Match } from 'aws-cdk-lib/assertions';
-import { MinecraftStack } from '../lib/minecraft-stack';
+import { MinecraftStack, WAKE_TARGET_TAG_KEY, WAKE_LINK_TOKEN_PARAMETER } from '../lib/minecraft-stack';
 import { ServerConfig, defaultConfig } from '../config/server-config';
 
 // ---------------------------------------------------------------------------
@@ -135,9 +135,17 @@ describe('IAM Role', () => {
     }
   });
 
-  test('has no EC2 attachment actions', () => {
+  test('has no EC2 attachment or start/stop actions', () => {
+    // Idle shutdown stops the instance from inside the OS (systemctl
+    // poweroff), and DNS wake runs in a separate Lambda - the instance role
+    // itself never gets EC2 control-plane actions.
     const policies = template.findResources('AWS::IAM::Policy');
-    const attachmentActions = ['ec2:AttachVolume', 'ec2:DetachVolume'];
+    const attachmentActions = [
+      'ec2:AttachVolume',
+      'ec2:DetachVolume',
+      'ec2:StartInstances',
+      'ec2:StopInstances',
+    ];
     for (const policy of Object.values(policies)) {
       const roles: unknown[] = policy.Properties.Roles ?? [];
       const appliesToInstanceRole = roles.some(role => JSON.stringify(role).includes('MinecraftInstanceRole'));
@@ -491,6 +499,17 @@ describe('DNS record - disabled by default', () => {
     });
   });
 
+  test('A record uses a 60-second TTL so lookups reach the Route 53 query log', () => {
+    const template = makeStack({
+      dnsHostname: 'mc.example.com',
+      hostedZoneId: 'Z1234567890ABCDEF',
+    });
+    template.hasResourceProperties('AWS::Route53::RecordSet', {
+      Type: 'A',
+      TTL: '60',
+    });
+  });
+
   test('outputs DnsConnectionAddress when DNS is configured', () => {
     const template = makeStack({
       dnsHostname: 'mc.example.com',
@@ -499,6 +518,88 @@ describe('DNS record - disabled by default', () => {
     template.hasOutput('DnsConnectionAddress', {
       Value: 'mc.example.com:25565',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 13 - Wake link
+// ---------------------------------------------------------------------------
+
+describe('Wake link', () => {
+  let template: Template;
+  beforeAll(() => { template = makeStack(); });
+
+  type Stmt = { Action: string | string[]; Resource: unknown; Sid?: string };
+  const wakeLinkStatements = (t: Template): Stmt[] =>
+    Object.entries(t.findResources('AWS::IAM::Policy'))
+      .filter(([id]) => id.startsWith('WakeLinkFunction'))
+      .flatMap(([, p]) => p.Properties.PolicyDocument.Statement as Stmt[]);
+  const actionsOf = (s: Stmt) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
+
+  test('is enabled by default', () => {
+    expect(defaultConfig.wakeLinkEnabled).toBe(true);
+  });
+
+  test('exposes a public function URL and outputs it', () => {
+    template.hasResourceProperties('AWS::Lambda::Url', { AuthType: 'NONE' });
+    template.hasOutput('WakeLinkUrl', {});
+  });
+
+  test('public invoke permission is only granted via the function URL', () => {
+    const perms = Object.values(template.findResources('AWS::Lambda::Permission'))
+      .filter(p => p.Properties.Principal === '*');
+    expect(perms.length).toBeGreaterThan(0);
+    for (const perm of perms) {
+      const viaUrl = perm.Properties.Action === 'lambda:InvokeFunctionUrl'
+        || perm.Properties.InvokedViaFunctionUrl === true;
+      expect(viaUrl).toBe(true);
+    }
+  });
+
+  test('passes instance, port, token parameter and idle minutes - never the token itself', () => {
+    const fns = Object.entries(template.findResources('AWS::Lambda::Function'))
+      .filter(([id]) => id.startsWith('WakeLinkFunction'));
+    expect(fns).toHaveLength(1);
+    const vars = fns[0][1].Properties.Environment.Variables;
+    expect(vars.INSTANCE_ID.Ref).toMatch(/^MinecraftInstance/);
+    expect(vars.SERVER_PORT).toBe(String(defaultConfig.minecraftPort));
+    expect(vars.TOKEN_PARAMETER).toBe(WAKE_LINK_TOKEN_PARAMETER);
+    expect(vars.IDLE_MINUTES).toBe(String(defaultConfig.idleShutdownMinutes));
+    expect(Object.keys(vars).sort()).toEqual(
+      ['IDLE_MINUTES', 'INSTANCE_ID', 'SERVER_ADDRESS', 'SERVER_PORT', 'TOKEN_PARAMETER'],
+    );
+  });
+
+  test('shows the Elastic IP by default and the DNS name when configured', () => {
+    const address = (t: Template) => Object.entries(t.findResources('AWS::Lambda::Function'))
+      .find(([id]) => id.startsWith('WakeLinkFunction'))![1].Properties.Environment.Variables.SERVER_ADDRESS;
+    expect(address(template)).toEqual({ Ref: 'MinecraftEip' });
+    expect(address(makeStack({ dnsHostname: 'mc.example.com', hostedZoneId: 'Z1' }))).toBe('mc.example.com');
+  });
+
+  test('ec2:StartInstances is scoped to the Minecraft instance ARN only', () => {
+    const starts = wakeLinkStatements(template).filter(s => actionsOf(s).includes('ec2:StartInstances'));
+    expect(starts).toHaveLength(1);
+    const resource = JSON.stringify(starts[0].Resource);
+    expect(resource).toContain(':instance/');
+    expect(resource).toMatch(/"Ref":"MinecraftInstance/);
+  });
+
+  test('ssm:GetParameter is scoped to the wake-link token parameter only', () => {
+    const reads = wakeLinkStatements(template).filter(s => actionsOf(s).includes('ssm:GetParameter'));
+    expect(reads).toHaveLength(1);
+    expect(JSON.stringify(reads[0].Resource)).toContain(`:parameter${WAKE_LINK_TOKEN_PARAMETER}"`);
+  });
+
+  test('cannot stop, terminate, or move volumes, and has no other actions', () => {
+    const actions = wakeLinkStatements(template).flatMap(actionsOf).sort();
+    expect(actions).toEqual(['ec2:DescribeInstances', 'ec2:StartInstances', 'ssm:GetParameter']);
+  });
+
+  test('is not created when wakeLinkEnabled is false', () => {
+    const t = makeStack({ wakeLinkEnabled: false });
+    t.resourceCountIs('AWS::Lambda::Url', 0);
+    expect(Object.keys(t.findOutputs('WakeLinkUrl'))).toHaveLength(0);
   });
 });
 
@@ -513,6 +614,30 @@ describe('EC2 Instance', () => {
   test('uses the configured instance type', () => {
     template.hasResourceProperties('AWS::EC2::Instance', {
       InstanceType: defaultConfig.instanceType,
+    });
+  });
+
+  test('passes IDLE_SHUTDOWN_MINUTES from config to user-data', () => {
+    const userData = (t: Template) => JSON.stringify(
+      Object.values(t.findResources('AWS::EC2::Instance'))[0].Properties.UserData,
+    );
+    expect(userData(template)).toContain(
+      `export IDLE_SHUTDOWN_MINUTES=\\"${defaultConfig.idleShutdownMinutes}\\"`,
+    );
+    expect(userData(makeStack({ idleShutdownMinutes: 0 }))).toContain(
+      'export IDLE_SHUTDOWN_MINUTES=\\"0\\"',
+    );
+  });
+
+  test('idle shutdown defaults to 10 minutes', () => {
+    expect(defaultConfig.idleShutdownMinutes).toBe(10);
+  });
+
+  test('is tagged as the DNS wake target with the stack name', () => {
+    template.hasResourceProperties('AWS::EC2::Instance', {
+      Tags: Match.arrayWith([
+        { Key: WAKE_TARGET_TAG_KEY, Value: 'TestStack' },
+      ]),
     });
   });
 
