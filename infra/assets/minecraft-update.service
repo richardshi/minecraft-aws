@@ -1,0 +1,20 @@
+[Unit]
+Description=Upgrade Minecraft to the latest release before it starts
+Documentation=file:///usr/local/bin/mc-update.sh
+Wants=network-online.target
+After=network-online.target
+# Ordering only: minecraft.service must not require this unit, so a failed or
+# timed-out check never stops the current version from starting.
+Before=minecraft.service
+RequiresMountsFor=/opt/minecraft
+
+[Service]
+Type=oneshot
+# Runs as root: it reads minecraft-env and restores file ownership.
+User=root
+EnvironmentFile=/opt/minecraft/minecraft-env
+ExecStart=/usr/local/bin/mc-update.sh apply
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

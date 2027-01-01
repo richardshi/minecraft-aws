@@ -123,6 +123,19 @@ the system must do and what constraints it must satisfy.
   parameter.
 - Players open the link, press **Start server**, and join by IP about 2 minutes later.
 
+### 7. Automatic Version Upgrades
+
+- With `autoUpgradeEnabled: true` (default `false`), the instance checks Mojang's manifest
+  at every boot, before Minecraft starts, and upgrades to the latest official release.
+  Never to snapshots or release candidates.
+- The world is backed up to S3 and copied locally first. If the new version doesn't report
+  ready within 5 minutes, the old version and world are restored, and that version is
+  skipped from then on.
+- A failed check or download never stops the current version from starting.
+- `minecraftVersion` is a minimum. Deploys never downgrade an installed version.
+- The instance role gains no new permissions. See
+  [auto-upgrade-plan.md](auto-upgrade-plan.md).
+
 ---
 
 ## Infrastructure Requirements
@@ -135,8 +148,8 @@ the system must do and what constraints it must satisfy.
 | Security group | Inbound TCP 25565 only; no SSH rule |
 | IAM role | Least-privilege: SSM, scoped S3, scoped CloudWatch Logs |
 | Elastic IP | Static public IPv4, `RemovalPolicy.RETAIN` |
-| CloudWatch log groups | `/minecraft/server` and `/minecraft/backup`, 30-day retention |
-| CloudWatch alarms | CPU > 90% (15 min), backup failure metric filter |
+| CloudWatch log groups | `/minecraft/server`, `/minecraft/backup` and `/minecraft/upgrade`, 30-day retention |
+| CloudWatch alarms | CPU > 90% (15 min); backup failure and upgrade failure metric filters, both sent by email (SNS) |
 | Idle shutdown | systemd timer, every minute; stops the instance after `idleShutdownMinutes` with no players |
 | Wake link | Lambda function URL (public, token-gated) -> `ec2:StartInstances` on this instance only |
 | DNS wake (optional) | `MinecraftWakeStack` in us-east-1: Route 53 query log -> Lambda -> `ec2:StartInstances` (tag-scoped) |
@@ -150,7 +163,8 @@ All tunable parameters are defined in `infra/config/server-config.ts`:
 
 - AWS region
 - EC2 instance type
-- Minecraft version
+- Minimum Minecraft version
+- Automatic upgrade toggle (`autoUpgradeEnabled`)
 - Minecraft port
 - EBS volume size
 - Java memory allocation (`-Xms`, `-Xmx`)

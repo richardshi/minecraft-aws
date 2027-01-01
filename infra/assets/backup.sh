@@ -19,6 +19,11 @@
 #   BACKUP_BUCKET      - S3 bucket name
 #   BACKUP_RETENTION   - number of backups to keep (default: 5)
 #   AWS_DEFAULT_REGION - AWS region
+#
+# Optional (used by mc-update.sh for pre-upgrade backups):
+#   BACKUP_OFFLINE=true - back up a stopped server: no console commands, and
+#                         refuse to run if minecraft.service is running
+#   BACKUP_PREFIX       - S3 key prefix; also limits what gets pruned
 
 set -euo pipefail
 
@@ -36,7 +41,8 @@ BUCKET="${BACKUP_BUCKET:?BACKUP_BUCKET environment variable is not set}"
 RETENTION="${BACKUP_RETENTION:-5}"
 FLUSH_TIMEOUT="${FLUSH_TIMEOUT:-30}"
 FIFO_WRITE_TIMEOUT="${FIFO_WRITE_TIMEOUT:-5}"
-S3_PREFIX="minecraft-backup"
+S3_PREFIX="${BACKUP_PREFIX:-minecraft-backup}"
+OFFLINE="${BACKUP_OFFLINE:-false}"
 
 # ---- Logging -----------------------------------------------------------------
 # The trailing `|| true` ensures a log-write failure (e.g. an unwritable
@@ -49,7 +55,12 @@ log() {
 # ---- Guard: check minecraft.service is active --------------------------------
 # Exit cleanly (exit 0) if the server is not running - the timer fires even
 # when the instance is running but the server is down for maintenance.
-if ! systemctl is-active --quiet minecraft.service; then
+if [[ "${OFFLINE}" == "true" ]]; then
+  if systemctl is-active --quiet minecraft.service; then
+    log "BACKUP_FAILED: offline backup requested but minecraft.service is running"
+    exit 1
+  fi
+elif ! systemctl is-active --quiet minecraft.service; then
   log "INFO: minecraft.service is not active - skipping backup"
   exit 0
 fi
@@ -73,7 +84,9 @@ fi
 _fifo_write() {
   timeout "${FIFO_WRITE_TIMEOUT}s" bash -c "printf '%s\n' \"$1\" > \"${FIFO}\"" 2>/dev/null || true
 }
-trap '_fifo_write "save-on"; log "INFO: save-on sent"' EXIT
+if [[ "${OFFLINE}" != "true" ]]; then
+  trap '_fifo_write "save-on"; log "INFO: save-on sent"' EXIT
+fi
 
 # ---- Read level-name from server.properties ----------------------------------
 PROPS_FILE="${MINECRAFT_DIR}/server.properties"
@@ -94,6 +107,8 @@ fi
 log "INFO: starting backup (level-name='${LEVEL_NAME}')"
 
 # ---- Safe flush: save-off then save-all flush --------------------------------
+# A stopped server has already saved its world, so there is nothing to flush.
+if [[ "${OFFLINE}" != "true" ]]; then
 LOG_SIZE_BEFORE_FLUSH=$(wc -c < "${SERVER_LOG}" 2>/dev/null || echo 0)
 _fifo_write "save-off"
 _fifo_write "save-all flush"
@@ -117,6 +132,7 @@ if [[ "${FLUSH_CONFIRMED}" != "true" ]]; then
 fi
 
 log "INFO: world flush confirmed after ${ELAPSED}s"
+fi
 
 # ---- Build tar path array (only existing paths) ------------------------------
 declare -a TAR_PATHS=()

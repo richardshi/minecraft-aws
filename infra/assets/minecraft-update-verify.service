@@ -1,0 +1,19 @@
+[Unit]
+Description=Confirm that a Minecraft upgrade started, or roll it back
+Documentation=file:///usr/local/bin/mc-update.sh
+After=minecraft.service minecraft-update.service
+RequiresMountsFor=/opt/minecraft
+# Only after minecraft-update.service swapped the jar.
+ConditionPathExists=/opt/minecraft/.update/in-progress
+
+[Service]
+Type=oneshot
+# Runs as root: it may stop and start minecraft.service.
+User=root
+EnvironmentFile=/opt/minecraft/minecraft-env
+ExecStart=/usr/local/bin/mc-update.sh verify
+# 300s wait for the server, plus stopping it and restoring the world.
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

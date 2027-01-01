@@ -22,7 +22,11 @@ export interface ServerConfig {
   /** EC2 instance type. t3.medium provides 4 GB RAM and is suitable for small groups. */
   instanceType: string;
 
-  /** Minecraft Java Edition version string, e.g. '26.1.2'. */
+  /**
+   * Minimum Minecraft Java Edition version, e.g. '26.1.2'. A new server starts
+   * with this version, and an older one is upgraded to it at deploy time. A
+   * newer installed version is kept, never downgraded.
+   */
   minecraftVersion: string;
 
   /** TCP port the Minecraft server listens on. Default is 25565. */
@@ -45,6 +49,13 @@ export interface ServerConfig {
    * (a final backup is taken first). 0 disables idle shutdown.
    */
   idleShutdownMinutes: number;
+
+  /**
+   * At every boot, before Minecraft starts, upgrade to the latest official
+   * release. Backs up first, and rolls back if the new version doesn't start.
+   * See docs/auto-upgrade-plan.md.
+   */
+  autoUpgradeEnabled: boolean;
 
   /**
    * Deploy the wake link: a public Lambda function URL that shows server
@@ -108,6 +119,9 @@ export const defaultConfig: ServerConfig = {
   javaMemoryXmx: '2G',
   backupRetentionCount: 5,
   idleShutdownMinutes: 10,
+  // Off until mc-update.sh has been checked on the real instance (see the
+  // rollout steps in docs/auto-upgrade-plan.md).
+  autoUpgradeEnabled: false,
   wakeLinkEnabled: true,
   autoStartOnDnsLookup: true,
 

@@ -200,6 +200,16 @@ The allocation ID is a stack output (`EipAllocationId`).
    `instanceInitiatedShutdownBehavior=stop` makes this an EC2 stop. `ExecStop` saves
    the world.
 
+### Automatic Version Upgrades
+
+Off by default (`autoUpgradeEnabled`). At boot, `minecraft-update.service` runs
+`mc-update.sh apply` before `minecraft.service`. If Mojang has a newer release, it backs
+up the world, keeps a local copy, and swaps `server.jar`. `minecraft-update-verify.service`
+then waits for the server to report ready, and restores the old version and world if it
+doesn't. `minecraft.service` is only ordered after the first unit and doesn't require it,
+so a failed check never stops the server from starting. See
+[auto-upgrade-plan.md](auto-upgrade-plan.md).
+
 ### Wake Link
 
 A Lambda behind a public function URL (`Task 13` in `minecraft-stack.ts`, code in

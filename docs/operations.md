@@ -384,8 +384,37 @@ tail -20 /var/log/minecraft/backup.log
 
 ## Upgrading the Minecraft Version
 
-Players can only join when their client version matches the server. To upgrade the
-server, run this from `infra/` on your local machine:
+Players can only join when their client version matches the server.
+
+### Automatic upgrades
+
+With `autoUpgradeEnabled: true` in `infra/config/server-config.ts` (off by default), the
+server checks for a new official release at every boot and upgrades before Minecraft
+starts. It backs up first, and goes back to the old version if the new one doesn't
+start. `minecraftVersion` is then only the minimum version. See
+[auto-upgrade-plan.md](auto-upgrade-plan.md) for how it works.
+
+```bash
+sudo mc-update.sh --check                     # installed vs latest; changes nothing
+tail -50 /var/log/minecraft/upgrade.log       # also in CloudWatch: /minecraft/upgrade
+sudo touch /opt/minecraft/.no-auto-upgrade    # pause
+sudo rm /opt/minecraft/.no-auto-upgrade       # resume
+sudo mc-update.sh --rollback                  # go back to the pre-upgrade copy
+sudo rm /opt/minecraft/.update/failed-version # retry a version that was rolled back
+```
+
+`--rollback` removes everything played since the upgrade from the live world. The
+replaced world is kept in `/opt/minecraft/.update/failed/` until the next upgrade.
+If `minecraftVersion` in config is the version you rolled back from, lower it too, or the
+next deploy installs it again.
+
+If the upgrade or backup alarm fires, AWS emails the address in
+`/minecraft/budget-alert-email`. Click the confirmation link AWS sends after the first
+deploy, or no alerts arrive.
+
+### Manual upgrades
+
+To upgrade the server yourself, run this from `infra/` on your local machine:
 
 ```bash
 scripts/upgrade-minecraft-version.sh 26.4.1
@@ -422,8 +451,17 @@ grep 'Done (' /var/log/minecraft/server.log
 Commit the `server-config.ts` change.
 
 **Rollback:** you can't just set the version back, because the world has already
-been upgraded. Set `minecraftVersion` back, deploy, and then restore the pre-upgrade
-backup the script took (see `docs/backup-and-restore.md`).
+been upgraded, and `install.sh` never replaces a newer version with an older one. After
+a manual upgrade:
+
+1. On the instance, pause automatic upgrades and remove the version marker, which lets
+   `install.sh` install the older version:
+   ```bash
+   sudo touch /opt/minecraft/.no-auto-upgrade
+   sudo rm /opt/minecraft/.minecraft-version
+   ```
+2. Set `minecraftVersion` back and deploy.
+3. Restore the pre-upgrade backup the script took (see `docs/backup-and-restore.md`).
 
 ---
 
