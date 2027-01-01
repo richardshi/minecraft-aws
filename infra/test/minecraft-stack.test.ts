@@ -350,6 +350,31 @@ describe('CloudWatch Alarms', () => {
     });
   });
 
+  test('upgrade alarm watches UPGRADE_FAILED and UPGRADE_BLOCKED in /minecraft/upgrade', () => {
+    template.hasResourceProperties('AWS::Logs::LogGroup', { LogGroupName: '/minecraft/upgrade' });
+    template.hasResourceProperties('AWS::Logs::MetricFilter', {
+      FilterPattern: '?"UPGRADE_FAILED" ?"UPGRADE_BLOCKED"',
+      LogGroupName: { Ref: Match.stringLikeRegexp('^MinecraftUpgradeLogGroup') },
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'MinecraftUpgradeFailure',
+      Threshold: 1,
+    });
+  });
+
+  test('backup and upgrade alarms email the SSM-held address', () => {
+    for (const AlarmName of ['MinecraftBackupFailure', 'MinecraftUpgradeFailure']) {
+      template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName,
+        AlarmActions: [{ Ref: Match.stringLikeRegexp('^MinecraftAlertTopic') }],
+      });
+    }
+    template.hasResourceProperties('AWS::SNS::Subscription', {
+      Protocol: 'email',
+      Endpoint: '{{resolve:ssm:/minecraft/budget-alert-email}}',
+    });
+  });
+
   test('creates CPU high alarm with threshold 90', () => {
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       AlarmName: 'MinecraftCpuHigh',
@@ -626,6 +651,17 @@ describe('EC2 Instance', () => {
     );
     expect(userData(makeStack({ idleShutdownMinutes: 0 }))).toContain(
       'export IDLE_SHUTDOWN_MINUTES=\\"0\\"',
+    );
+  });
+
+  test('passes AUTO_UPGRADE_ENABLED from config to user-data, off by default', () => {
+    const userData = (t: Template) => JSON.stringify(
+      Object.values(t.findResources('AWS::EC2::Instance'))[0].Properties.UserData,
+    );
+    expect(defaultConfig.autoUpgradeEnabled).toBe(false);
+    expect(userData(template)).toContain('export AUTO_UPGRADE_ENABLED=\\"false\\"');
+    expect(userData(makeStack({ autoUpgradeEnabled: true }))).toContain(
+      'export AUTO_UPGRADE_ENABLED=\\"true\\"',
     );
   });
 

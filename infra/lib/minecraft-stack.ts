@@ -7,6 +7,8 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cloudwatchActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as sns from 'aws-cdk-lib/aws-sns';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
 import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
@@ -230,6 +232,36 @@ export class MinecraftStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
+    // mc-update.sh writes here at boot. UPGRADE_FAILED = a new version was rolled
+    // back; UPGRADE_BLOCKED = a release exists but can't be installed.
+    const upgradeLogGroup = new logs.LogGroup(this, 'MinecraftUpgradeLogGroup', {
+      logGroupName: '/minecraft/upgrade',
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+
+    const upgradeFailureFilter = new logs.MetricFilter(this, 'UpgradeFailureFilter', {
+      logGroup: upgradeLogGroup,
+      metricNamespace: 'Minecraft',
+      metricName: 'UpgradeFailures',
+      filterPattern: logs.FilterPattern.anyTerm('UPGRADE_FAILED', 'UPGRADE_BLOCKED'),
+      metricValue: '1',
+      defaultValue: 0,
+    });
+
+    const upgradeFailureAlarm = new cloudwatch.Alarm(this, 'UpgradeFailureAlarm', {
+      alarmName: 'MinecraftUpgradeFailure',
+      alarmDescription: 'A Minecraft version upgrade failed or was blocked - see /minecraft/upgrade',
+      metric: upgradeFailureFilter.metric({
+        statistic: 'Sum',
+        period: Duration.hours(1),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
     // Budget alert email is never stored in source or config. It's read from
     // an existing SSM parameter via a CloudFormation dynamic reference
     // ({{resolve:ssm:...}}), resolved by CloudFormation at deploy time - the
@@ -247,6 +279,20 @@ export class MinecraftStack extends cdk.Stack {
         forceDynamicReference: true,
       },
     ).stringValue;
+
+    // Emails the same address when a backup or an upgrade fails. AWS sends a
+    // confirmation link first; nothing is delivered until it is clicked.
+    const alertTopic = new sns.Topic(this, 'MinecraftAlertTopic', {
+      displayName: 'Minecraft server alerts',
+    });
+    new sns.CfnSubscription(this, 'MinecraftAlertEmail', {
+      topicArn: alertTopic.topicArn,
+      protocol: 'email',
+      endpoint: budgetAlertEmail,
+    });
+    for (const alarm of [backupFailureAlarm, upgradeFailureAlarm]) {
+      alarm.addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
+    }
 
     // Monthly billing budget with email alert
     new budgets.CfnBudget(this, 'MinecraftBudget', {
@@ -349,6 +395,7 @@ export class MinecraftStack extends cdk.Stack {
       `export BACKUP_BUCKET="${backupBucket.bucketName}"`,
       `export BACKUP_RETENTION="${config.backupRetentionCount}"`,
       `export IDLE_SHUTDOWN_MINUTES="${config.idleShutdownMinutes}"`,
+      `export AUTO_UPGRADE_ENABLED="${config.autoUpgradeEnabled}"`,
       `export AWS_DEFAULT_REGION="${this.region}"`,
       // Volume ID is not known until synth time - use CloudFormation Ref via token
       `export EBS_VOLUME_ID="${dataVolume.volumeId}"`,

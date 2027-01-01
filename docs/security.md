@@ -87,6 +87,15 @@ instance from inside the OS with `systemctl poweroff`, and
 `instanceInitiatedShutdownBehavior=stop` turns that into an EC2 stop.
 `mc-player-count` only talks to the Minecraft server on `127.0.0.1`.
 
+### Automatic Version Upgrades
+
+Automatic upgrades (off by default) add no permissions to the instance role. When they
+are on, the instance installs new Mojang releases that nobody has reviewed. `mc-update.sh`
+only downloads over HTTPS from `*.mojang.com` and checks the SHA1 from Mojang's manifest.
+That protects against corruption, not against a compromise of Mojang itself. The server
+still runs as the unprivileged `minecraft` user. New versions are installed under the
+EULA acceptance given at deploy time.
+
 ---
 
 ## Wake Link (public Lambda function URL)

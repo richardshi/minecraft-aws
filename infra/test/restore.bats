@@ -359,3 +359,11 @@ configure_ready_on_start() {
   [ ! -d "${MINECRAFT_DIR}/.restore-staging" ]
   ! compgen -G "${MINECRAFT_DIR}/world.pre-restore.*" > /dev/null
 }
+
+@test "refuses to run while a version upgrade is in progress" {
+  mkdir -p "${MINECRAFT_DIR}/.update"
+  touch "${MINECRAFT_DIR}/.update/in-progress"
+  run_restore --backup-key whatever.tar.gz
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"upgrade is in progress"* ]]
+}

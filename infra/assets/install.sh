@@ -4,6 +4,9 @@
 # Runs as root on first boot via EC2 user-data, and can be re-run manually
 # via SSM Session Manager to apply updates (see docs/operations.md).
 #
+# Optional: AUTO_UPGRADE_ENABLED=true upgrades to the latest release at every boot
+# (mc-update.sh). MINECRAFT_VERSION is the minimum version, not an exact one.
+#
 # Required environment variables (injected by CDK user-data):
 #   MINECRAFT_EULA_ACCEPTED  - must be "true" (operator must accept EULA first)
 #   MINECRAFT_VERSION        - e.g. "26.1.2"
@@ -183,7 +186,8 @@ mkdir -p "${LOG_DIR}"
 # MINECRAFT_USER) would then fail with "Permission denied" on every future
 # run, since only the initial mkdir/chown below runs once, before these
 # files exist otherwise.
-touch "${LOG_DIR}/server.log" "${LOG_DIR}/backup.log" "${LOG_DIR}/idle.log"
+touch "${LOG_DIR}/server.log" "${LOG_DIR}/backup.log" "${LOG_DIR}/idle.log" \
+      "${LOG_DIR}/upgrade.log"
 
 chown -R "${MINECRAFT_USER}:${MINECRAFT_USER}" "${MINECRAFT_DIR}" "${LOG_DIR}"
 
@@ -191,12 +195,26 @@ chown -R "${MINECRAFT_USER}:${MINECRAFT_USER}" "${MINECRAFT_DIR}" "${LOG_DIR}"
 JAR_PATH="${MINECRAFT_DIR}/server.jar"
 VERSION_MARKER="${MINECRAFT_DIR}/.minecraft-version"
 
+# If the last instance went away in the middle of an upgrade, settle that first:
+# it decides which version is installed.
+bash "${SCRIPT_DIR}/mc-update.sh" recover
+
 INSTALLED_VERSION=""
 if [[ -f "${VERSION_MARKER}" ]]; then
   INSTALLED_VERSION="$(tr -d '[:space:]' < "${VERSION_MARKER}" 2>/dev/null || true)"
 fi
 
-if [[ ! -f "${JAR_PATH}" || "${INSTALLED_VERSION}" != "${MINECRAFT_VERSION}" ]]; then
+# MINECRAFT_VERSION is a minimum: mc-update.sh may have moved the server past
+# it, and an older server can't safely open a newer world. So never downgrade.
+# Without a version marker, install MINECRAFT_VERSION (docs/operations.md uses
+# that for deliberate downgrades).
+NEWEST_VERSION="$(printf '%s\n%s\n' "${INSTALLED_VERSION}" "${MINECRAFT_VERSION}" | sort -V | tail -n1)"
+
+if [[ -f "${JAR_PATH}" && -n "${INSTALLED_VERSION}" \
+      && "${INSTALLED_VERSION}" != "${MINECRAFT_VERSION}" \
+      && "${NEWEST_VERSION}" == "${INSTALLED_VERSION}" ]]; then
+  log "Installed version ${INSTALLED_VERSION} is newer than the minimum ${MINECRAFT_VERSION}, keeping it"
+elif [[ ! -f "${JAR_PATH}" || "${INSTALLED_VERSION}" != "${MINECRAFT_VERSION}" ]]; then
   log "Downloading Minecraft server JAR version ${MINECRAFT_VERSION}..."
   if [[ -f "${JAR_PATH}" ]]; then
     if [[ -n "${INSTALLED_VERSION}" ]]; then
@@ -248,6 +266,11 @@ else:
   log "server.jar downloaded and verified (SHA1: ${SERVER_SHA1})"
 else
   log "server.jar version ${MINECRAFT_VERSION} already present at ${JAR_PATH}, skipping download"
+fi
+
+if [[ "${EXIT_AFTER_JAR_SETUP:-false}" == "true" ]]; then
+  log "EXIT_AFTER_JAR_SETUP requested - stopping after the server JAR"
+  exit 0
 fi
 
 # ---- server.properties (write only if absent - preserves operator edits) ----
@@ -305,13 +328,15 @@ BACKUP_BUCKET=${BACKUP_BUCKET}
 BACKUP_RETENTION=${BACKUP_RETENTION}
 AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION}
 IDLE_SHUTDOWN_MINUTES=${IDLE_SHUTDOWN_MINUTES:-0}
+AUTO_UPGRADE_ENABLED=${AUTO_UPGRADE_ENABLED:-false}
 EOF
 chown root:root "${ENV_FILE}"
 chmod 640 "${ENV_FILE}"
 
 # ---- Install scripts to /usr/local/bin --------------------------------------
 log "Installing scripts to /usr/local/bin/..."
-for script in start-minecraft.sh backup.sh restore.sh find-ebs-device.sh idle-check.sh; do
+for script in start-minecraft.sh backup.sh restore.sh find-ebs-device.sh idle-check.sh \
+              mc-update.sh; do
   install -o root -g root -m 0755 "${SCRIPT_DIR}/${script}" "/usr/local/bin/${script}"
 done
 install -o root -g root -m 0755 "${SCRIPT_DIR}/mc-player-count.py" /usr/local/bin/mc-player-count
@@ -319,7 +344,8 @@ install -o root -g root -m 0755 "${SCRIPT_DIR}/mc-player-count.py" /usr/local/bi
 # ---- Install systemd units --------------------------------------------------
 log "Installing systemd unit files..."
 for unit in minecraft.service minecraft-backup.service minecraft-backup.timer \
-            minecraft-idle.service minecraft-idle.timer; do
+            minecraft-idle.service minecraft-idle.timer \
+            minecraft-update.service minecraft-update-verify.service; do
   install -o root -g root -m 0644 "${SCRIPT_DIR}/${unit}" "/etc/systemd/system/${unit}"
 done
 
@@ -349,11 +375,17 @@ systemctl enable --now minecraft-backup.timer
 # Idle shutdown: idle-check.sh is a no-op when IDLE_SHUTDOWN_MINUTES=0, so the
 # timer is always enabled and the env file alone decides whether it acts.
 systemctl enable --now minecraft-idle.timer
+# Boot-time only. mc-update.sh does nothing when AUTO_UPGRADE_ENABLED isn't true.
+systemctl enable minecraft-update.service minecraft-update-verify.service
 
 # Start Minecraft (only if not already running)
 if ! systemctl is-active --quiet minecraft.service; then
+  # systemd runs these around minecraft.service at boot; this first start
+  # isn't a boot, so call them here. Neither ever fails.
+  /usr/local/bin/mc-update.sh apply
   systemctl start minecraft.service
   log "minecraft.service started"
+  /usr/local/bin/mc-update.sh verify
 else
   log "minecraft.service already running"
 fi

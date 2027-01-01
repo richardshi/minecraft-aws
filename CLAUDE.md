@@ -108,6 +108,11 @@ Key design points that shape how changes should be made:
   players. After `idleShutdownMinutes` with nobody online it runs a final backup and
   then `systemctl poweroff`. `instanceInitiatedShutdownBehavior=stop` makes that an
   EC2 stop, so the instance role needs no EC2 permissions. Don't give it any.
+- **Automatic upgrades run only at boot**: `mc-update.sh apply` runs before
+  `minecraft.service` and `verify` after it. Both must always exit 0, and
+  `minecraft.service` must never `Require` them, so a failed check can't stop the server
+  from starting. `minecraftVersion` is a minimum: `install.sh` must never downgrade,
+  because an older server can't safely open a newer world.
 - **The wake link is a public, token-gated Lambda function URL** (Task 13; code in
   `infra/lambda/wake-link/index.py`, deployed with `Code.fromAsset`). The token lives
   only in the operator-created SSM SecureString `/minecraft/wake-link-token`. Never put
@@ -131,7 +136,7 @@ Key design points that shape how changes should be made:
 - `infra/test/minecraft-wake-stack.test.ts` - the same style of assertions for
   `MinecraftWakeStack`.
 - `infra/test/*.bats` - bats tests for the instance-side scripts in isolation:
-  backup, restore, storage, `idle-check.sh`, `mc-player-count.py` (against a fake
+  backup, restore, storage, `idle-check.sh`, `mc-update.sh`, `mc-player-count.py` (against a fake
   SLP server), and the wake-link Lambda (`wake-link.bats`, against a fake boto3; it
   runs python with `-B` so no `__pycache__` ends up in the deployed Lambda
   directory). `npm run test:shell` runs them all;
