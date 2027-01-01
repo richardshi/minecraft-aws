@@ -1,6 +1,7 @@
 # Plan: Idle Auto-Shutdown and Wake Link
 
-Status: **implemented, not yet deployed** (December 2026).
+Status: **deployed on 2027-01-01; live checks partly done** (see
+[Verification](#verification)). DNS wake is built but not enabled.
 
 > The wake link described here was later replaced by the login page. See
 > [operations.md](operations.md#login-page).
@@ -79,6 +80,10 @@ They are now requirements 4–6 there.
 
 ## Rollout (operator, after review)
 
+Steps 1 and 2 were done on 2027-01-01. The login page replaced steps 3 and 4: players are
+added with `infra/scripts/players.sh` instead of sharing a token. Step 5 is optional and
+not started. The original steps are kept for reference.
+
 1. `cd infra && npm run predeploy`, then `npx cdk diff MinecraftStack`. Expect
    instance replacement (the asset/user-data changed; handled by the existing volume
    handoff), plus the new wake-link Lambda, function URL and permissions.
@@ -89,7 +94,7 @@ They are now requirements 4–6 there.
      --type SecureString --value "$(openssl rand -hex 16)" --region us-west-2
    ```
 4. Share `<WakeLinkUrl>?key=<token>` with players. See
-   [operations.md](operations.md#wake-link).
+   [operations.md](operations.md#login-page).
 5. *(Optional, later)* To enable DNS wake: register a domain, set `dnsHostname` and
    `hostedZoneId`, run `cdk bootstrap` for us-east-1, then
    `npx cdk deploy MinecraftWakeStack`.
@@ -99,16 +104,17 @@ They are now requirements 4–6 there.
 - **Local (done):** tsc, 70 jest tests, 94 bats tests (`idle-check.bats`,
   `player-count.bats` and `wake-link.bats` are new), and `cdk synth`. The wake-link
   asset contains only `index.py`.
-- **After deploy (to do):**
-  - [ ] `systemctl list-timers minecraft-idle.timer` shows the timer is active, and
-        `/var/log/minecraft/idle.log` logs "idle clock started".
-  - [ ] With nobody online, the instance reaches `stopped` about 12 minutes after
-        boot, and a fresh backup appears in S3.
-  - [ ] The wake link without a key, or before the token exists, returns 403.
-  - [ ] The wake link with the key shows "Server is asleep". Pressing **Start
-        server** changes the instance to `running`, and within about 2 minutes the
-        page shows "Server is online".
-  - [ ] Pasting the link in a chat app does not start the server.
+- **After deploy** (updated 2027-01-01 for the login page, which replaced the wake link):
+  - [x] The idle timer runs: `idle.log` shows "idle clock started (players=0, shutdown
+        after 10 min idle)".
+  - [x] A player created with `players.sh` can log in to the login page.
+  - [ ] Join with a 26.4.1 client and confirm the world is intact.
+  - [ ] With nobody online, the instance stops itself about 12 minutes after boot, and
+        a fresh backup appears in S3. Not seen yet: on 2027-01-01 the instance was
+        stopped by a stop request about 6 minutes after the idle clock started.
+  - [ ] Pressing **Start** on the login page starts the stopped instance, and the page
+        then shows the server as online.
+  - [ ] Pasting the page link in a chat app does not start the server.
 
 ## Known limitations
 

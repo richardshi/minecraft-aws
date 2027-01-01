@@ -1,6 +1,7 @@
 # Plan: Automatic Minecraft Version Upgrades
 
-Status: **implemented, not yet deployed; off by default** (December 2026).
+Status: **deployed on 2027-01-01, still switched off** (`autoUpgradeEnabled: false`).
+Next: step 2 of the [rollout](#rollout).
 
 ## Context
 
@@ -189,10 +190,13 @@ It also marks the version as failed, so it isn't reinstalled at the next boot.
 
 ## Rollout
 
-1. Deploy with `autoUpgradeEnabled: false`. This replaces the instance. Click the
-   confirmation link in the email from AWS.
-2. Run `mc-update.sh --check` on the instance and confirm that the result is right.
-3. Set `autoUpgradeEnabled: true` and deploy. This replaces the instance again. Later Minecraft releases need no deploy.
+1. **Done (2027-01-01).** Deploy with `autoUpgradeEnabled: false`. This replaces the
+   instance. Click the confirmation link in the email from AWS. The server came up on
+   26.4.1 and `upgrade.log` says "auto-upgrade is disabled", as expected.
+2. **To do.** Run `sudo mc-update.sh --check` on the instance and confirm that the
+   result is right.
+3. **To do.** Do the upgrade and rollback trial described under [Testing](#testing).
+4. **To do.** Set `autoUpgradeEnabled: true` and deploy. This replaces the instance again. Later Minecraft releases need no deploy.
 
 ## Known limitations
 
