@@ -7,6 +7,8 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cloudwatchActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as sns from 'aws-cdk-lib/aws-sns';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
 import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
@@ -14,6 +16,12 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { ServerConfig } from '../config/server-config.js';
+
+/** SSM path holding one SecureString per login-page player (see scripts/players.sh). */
+export const PLAYERS_PREFIX = '/minecraft/players/';
+
+/** Tag on the EC2 instance that the DNS wake Lambda looks up and is scoped to. */
+export const WAKE_TARGET_TAG_KEY = 'minecraft:wake-target';
 
 export interface MinecraftStackProps extends cdk.StackProps {
   serverConfig: ServerConfig;
@@ -224,6 +232,36 @@ export class MinecraftStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
+    // mc-update.sh writes here at boot. UPGRADE_FAILED = a new version was rolled
+    // back; UPGRADE_BLOCKED = a release exists but can't be installed.
+    const upgradeLogGroup = new logs.LogGroup(this, 'MinecraftUpgradeLogGroup', {
+      logGroupName: '/minecraft/upgrade',
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+
+    const upgradeFailureFilter = new logs.MetricFilter(this, 'UpgradeFailureFilter', {
+      logGroup: upgradeLogGroup,
+      metricNamespace: 'Minecraft',
+      metricName: 'UpgradeFailures',
+      filterPattern: logs.FilterPattern.anyTerm('UPGRADE_FAILED', 'UPGRADE_BLOCKED'),
+      metricValue: '1',
+      defaultValue: 0,
+    });
+
+    const upgradeFailureAlarm = new cloudwatch.Alarm(this, 'UpgradeFailureAlarm', {
+      alarmName: 'MinecraftUpgradeFailure',
+      alarmDescription: 'A Minecraft version upgrade failed or was blocked - see /minecraft/upgrade',
+      metric: upgradeFailureFilter.metric({
+        statistic: 'Sum',
+        period: Duration.hours(1),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
     // Budget alert email is never stored in source or config. It's read from
     // an existing SSM parameter via a CloudFormation dynamic reference
     // ({{resolve:ssm:...}}), resolved by CloudFormation at deploy time - the
@@ -241,6 +279,20 @@ export class MinecraftStack extends cdk.Stack {
         forceDynamicReference: true,
       },
     ).stringValue;
+
+    // Emails the same address when a backup or an upgrade fails. AWS sends a
+    // confirmation link first; nothing is delivered until it is clicked.
+    const alertTopic = new sns.Topic(this, 'MinecraftAlertTopic', {
+      displayName: 'Minecraft server alerts',
+    });
+    new sns.CfnSubscription(this, 'MinecraftAlertEmail', {
+      topicArn: alertTopic.topicArn,
+      protocol: 'email',
+      endpoint: budgetAlertEmail,
+    });
+    for (const alarm of [backupFailureAlarm, upgradeFailureAlarm]) {
+      alarm.addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
+    }
 
     // Monthly billing budget with email alert
     new budgets.CfnBudget(this, 'MinecraftBudget', {
@@ -312,7 +364,10 @@ export class MinecraftStack extends cdk.Stack {
         zone: hostedZone,
         recordName: config.dnsHostname,
         target: route53.RecordTarget.fromIpAddresses(eip.ref),
-        ttl: Duration.minutes(5),
+        // Short TTL so resolvers re-ask Route 53 often: DNS-triggered
+        // auto-start (MinecraftWakeStack) only sees lookups that reach
+        // Route 53's query log, not ones answered from a resolver cache.
+        ttl: Duration.seconds(60),
         comment: 'Minecraft server Elastic IP',
       });
     }
@@ -339,6 +394,8 @@ export class MinecraftStack extends cdk.Stack {
       `export JAVA_XMX="${config.javaMemoryXmx}"`,
       `export BACKUP_BUCKET="${backupBucket.bucketName}"`,
       `export BACKUP_RETENTION="${config.backupRetentionCount}"`,
+      `export IDLE_SHUTDOWN_MINUTES="${config.idleShutdownMinutes}"`,
+      `export AUTO_UPGRADE_ENABLED="${config.autoUpgradeEnabled}"`,
       `export AWS_DEFAULT_REGION="${this.region}"`,
       // Volume ID is not known until synth time - use CloudFormation Ref via token
       `export EBS_VOLUME_ID="${dataVolume.volumeId}"`,
@@ -383,8 +440,15 @@ export class MinecraftStack extends cdk.Stack {
 
     // instanceInitiatedShutdownBehavior: stop - OS shutdown/reboot stops the
     // instance rather than terminating it. Protects against accidental data loss.
+    // This is also what makes idle shutdown (idle-check.sh -> systemctl
+    // poweroff) stop the instance instead of terminating it.
     const cfnInstance = instance.node.defaultChild as ec2.CfnInstance;
     cfnInstance.instanceInitiatedShutdownBehavior = 'stop';
+
+    // DNS-triggered auto-start (MinecraftWakeStack, us-east-1) finds the
+    // instance by this tag, and its StartInstances permission is conditioned
+    // on it - so instance replacement needs no change to the wake stack.
+    Tags.of(instance).add(WAKE_TARGET_TAG_KEY, this.stackName);
 
     const volumeAttachmentHandler = new lambda.Function(this, 'VolumeAttachmentHandler', {
       runtime: lambda.Runtime.PYTHON_3_12,
@@ -588,6 +652,80 @@ def handler(event, context):
     });
 
     // =========================================================================
+    // Task 13 - Login page (players log in and start the server)
+    // =========================================================================
+
+    // A public Lambda function URL; the function itself checks logins. Players'
+    // password hashes are not in source or in the template: the operator creates
+    // them in SSM with scripts/players.sh, and nobody can log in until then.
+    // GET never starts anything, so chat-app link previews can't wake the server.
+    // The construct IDs still say "WakeLink": renaming them would change the URL.
+    let wakeLinkUrl: lambda.FunctionUrl | undefined;
+    if (config.wakeLinkEnabled) {
+      const wakeLinkLogGroup = new logs.LogGroup(this, 'WakeLinkLogGroup', {
+        retention: logs.RetentionDays.ONE_MONTH,
+        removalPolicy: RemovalPolicy.DESTROY,
+      });
+
+      const wakeLinkFunction = new lambda.Function(this, 'WakeLinkFunction', {
+        runtime: lambda.Runtime.PYTHON_3_12,
+        handler: 'index.handler',
+        code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/wake-link'), {
+          exclude: ['__pycache__', '*.pyc'],
+        }),
+        timeout: Duration.seconds(10),
+        memorySize: 256, // also buys CPU: password hashing is slow on purpose
+        logGroup: wakeLinkLogGroup,
+        description: 'Login page: shows Minecraft server status and starts the stopped instance',
+        environment: {
+          SERVERS: this.toJsonString([{
+            id: 'main',
+            name: 'Minecraft',
+            instanceId: instance.instanceId,
+            address: config.dnsHostname && config.hostedZoneId ? config.dnsHostname : eip.ref,
+            port: config.minecraftPort,
+          }]),
+          PLAYERS_PREFIX,
+          IDLE_MINUTES: String(config.idleShutdownMinutes),
+        },
+      });
+
+      // Start-only, and only this instance. No stop/terminate/volume actions.
+      wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'DescribeInstances',
+        effect: iam.Effect.ALLOW,
+        actions: ['ec2:DescribeInstances'],
+        resources: ['*'], // DescribeInstances does not support resource-level scoping
+      }));
+      wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'StartMinecraftInstance',
+        effect: iam.Effect.ALLOW,
+        actions: ['ec2:StartInstances'],
+        resources: [this.formatArn({
+          service: 'ec2',
+          resource: 'instance',
+          resourceName: instance.instanceId,
+        })],
+      }));
+      // SecureString with the AWS-managed aws/ssm key: its key policy already
+      // allows decryption through SSM for principals in the account.
+      wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
+        sid: 'ReadPlayers',
+        effect: iam.Effect.ALLOW,
+        actions: ['ssm:GetParameter'],
+        resources: [this.formatArn({
+          service: 'ssm',
+          resource: 'parameter',
+          resourceName: `${PLAYERS_PREFIX.replace(/^\//, '')}*`,
+        })],
+      }));
+
+      wakeLinkUrl = wakeLinkFunction.addFunctionUrl({
+        authType: lambda.FunctionUrlAuthType.NONE,
+      });
+    }
+
+    // =========================================================================
     // Stack outputs
     // =========================================================================
 
@@ -632,6 +770,13 @@ def handler(event, context):
       value: backupLogGroup.logGroupName,
       description: 'CloudWatch log group for Minecraft backup logs',
     });
+
+    if (wakeLinkUrl) {
+      new CfnOutput(this, 'LoginPageUrl', {
+        value: wakeLinkUrl.url,
+        description: 'Login page for players. Add players with scripts/players.sh add <name>',
+      });
+    }
 
     // DNS output only when configured
     if (config.dnsHostname && config.hostedZoneId) {

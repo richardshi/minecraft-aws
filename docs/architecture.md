@@ -4,8 +4,11 @@
 
 A single EC2 instance running Minecraft Java Edition on Amazon Linux 2023, with a
 persistent EBS data volume, hourly backups to S3, a static Elastic IP, and administration
-via AWS Systems Manager Session Manager. All infrastructure is defined in AWS CDK (TypeScript)
-under `infra/`.
+via AWS Systems Manager Session Manager. The instance stops itself after 10 minutes with
+no players online. Players start it again from a **login page** (a Lambda function
+URL). If a Route 53 hostname is configured, it also starts when a player's client looks
+up that hostname. All infrastructure is defined in AWS CDK
+(TypeScript) under `infra/`.
 
 ---
 
@@ -45,6 +48,13 @@ Minecraft Clients                    Admin (SSM Session Manager)
               │        ├─ tar | aws s3 cp (stream)│
               │        ├─ head-object (verify)    │
               │        └─ prune old backups       │
+              │                                   │
+              │  minecraft-idle.timer (1 min)     │
+              │  └─ minecraft-idle.service        │
+              │     └─ idle-check.sh              │
+              │        ├─ mc-player-count (SLP)   │
+              │        └─ idle >= 10 min:         │
+              │           backup, then poweroff   │
               └─────────────────────────────────┘
                     |                    |
                     v                    v
@@ -67,6 +77,43 @@ Minecraft Clients                    Admin (SSM Session Manager)
 
             AWS Budget
             └─ Monthly threshold + email alert
+```
+
+### Login page flow (MinecraftStack)
+
+```
+Player opens https://<id>.lambda-url.us-west-2.on.aws/
+     |
+     v
+Login page Lambda (function URL, auth NONE; players checked against
+     |             SSM SecureStrings /minecraft/players/<name>)
+     |
+     ├─ GET          -> login form, or the server list with its status
+     |                  never starts anything (safe for link previews)
+     ├─ POST login   -> checks the password, sets a 30-day session cookie
+     └─ POST start   -> needs a session; StartInstances if stopped
+```
+
+### DNS wake flow (MinecraftWakeStack, us-east-1, optional)
+
+```
+Player refreshes server list
+     |  DNS lookup of mc.example.com (and _minecraft._tcp.mc.example.com)
+     v
+Route 53 hosted zone ── query logging ──> CloudWatch Logs (us-east-1)
+                                          /aws/route53/<zone-id>, 1-day retention
+                                                 |
+                                                 | subscription filter
+                                                 v
+                                          Wake Lambda (/minecraft/wake logs)
+                                          ├─ hostname match (case-insensitive)
+                                          ├─ DescribeInstances by tag
+                                          │  minecraft:wake-target=MinecraftStack
+                                          └─ StartInstances if state == stopped
+                                                 |
+                                                 v
+                                          EC2 instance (us-west-2) boots,
+                                          minecraft.service starts (~1-2 min)
 ```
 
 ---
@@ -136,6 +183,67 @@ aws ec2 release-address --allocation-id <EipAllocationId>
 
 The allocation ID is a stack output (`EipAllocationId`).
 
+### Idle Shutdown
+
+`minecraft-idle.timer` runs `idle-check.sh` (as root) every minute:
+
+1. Exit if `IDLE_SHUTDOWN_MINUTES` is 0, if `/opt/minecraft/.no-idle-shutdown`
+   exists, or if `minecraft.service` is inactive (maintenance or restore). The last two
+   also reset the idle clock.
+2. Query the player count over the Server List Ping protocol (`mc-player-count`, the
+   same request a client's server list makes). A failed query counts as zero players.
+3. If players are online, or this is the first check since boot, record the time as
+   last-active in `/run/minecraft-idle/` (tmpfs, so it is reset on every boot).
+4. When no one has been online for `IDLE_SHUTDOWN_MINUTES`, run
+   `minecraft-backup.service` once (best effort), then `systemctl poweroff`.
+   `instanceInitiatedShutdownBehavior=stop` makes this an EC2 stop. `ExecStop` saves
+   the world.
+
+### Automatic Version Upgrades
+
+Off by default (`autoUpgradeEnabled`). At boot, `minecraft-update.service` runs
+`mc-update.sh apply` before `minecraft.service`. If Mojang has a newer release, it backs
+up the world, keeps a local copy, and swaps `server.jar`. `minecraft-update-verify.service`
+then waits for the server to report ready, and restores the old version and world if it
+doesn't. `minecraft.service` is only ordered after the first unit and doesn't require it,
+so a failed check never stops the server from starting. See
+[auto-upgrade-plan.md](auto-upgrade-plan.md).
+
+### Login Page
+
+A Lambda behind a public function URL (`Task 13` in `minecraft-stack.ts`, code in
+`infra/lambda/wake-link/index.py`). The names still say "wake link", which it replaced:
+renaming the constructs would change the page's address.
+
+- **Players:** created by the operator with `infra/scripts/players.sh`. Each is an SSM
+  SecureString holding a salted scrypt hash of a generated password.
+- **Sessions:** a cookie signed with the player's own hash, so there is no session store
+  and no extra secret, and changing or removing a player ends their sessions.
+- **GET is read-only.** It lists the servers with their state and, when running, asks
+  Minecraft for the player count and version (Server List Ping). Chat apps fetch pasted
+  links for previews, so GET must never start anything.
+- **Starting** needs a session, and only works on a `stopped` instance.
+- **Server list:** the `SERVERS` environment variable, with one entry today. Another
+  server would also need its instance added to the Lambda's `ec2:StartInstances` scope.
+- **Scope:** the Lambda can start only this instance (by ARN) and read only the players.
+
+### DNS Wake (optional)
+
+A Minecraft client resolves the server's hostname whenever it refreshes the server list.
+`MinecraftWakeStack` (us-east-1, because Route 53 only delivers query logs there) turns
+those lookups into a start:
+
+- Route 53 query logging for the hosted zone is enabled by an `AwsCustomResource`.
+  CloudFormation only models query logging on a hosted zone it owns, and this zone is
+  referenced by ID.
+- A CloudWatch Logs subscription sends every query line to the wake Lambda. The
+  hostname match happens in the Lambda, not in the filter pattern, because resolvers
+  may randomize letter case (DNS 0x20) and filter patterns are case-sensitive.
+- The Lambda finds the instance by tag rather than by ID, so instance replacement
+  needs no change to the wake stack. If more than one tagged instance exists (only
+  during a deploy that replaces the instance), it does nothing.
+- The A record TTL is 60 seconds so lookups reach Route 53 rather than a resolver cache.
+
 ### Backup Pipeline
 
 1. systemd timer fires every hour (`OnCalendar=hourly`)
@@ -165,6 +273,12 @@ The allocation ID is a stack output (`EipAllocationId`).
 | RemovalPolicy.RETAIN everywhere | Protects persistent data from accidental deletion during CDK operations |
 | Stack termination protection | Prevents accidental `cdk destroy` from running without explicit override |
 | No EC2 API termination protection | Instance is replaceable; data is protected by EBS and S3 retention policies |
+| Idle shutdown via OS poweroff | No EC2 permissions needed on the instance role; `ExecStop` saves the world |
+| SLP query for player count | TCP connection counting would mistake port scanners for players |
+| DNS query logging for wake | Only option that works with the instance stopped and nothing else always-on; costs cents |
+| Login page as the default trigger | No domain needed; costs nothing; the same ~2 min wait as DNS wake |
+| Login page starts servers only on POST | Chat-app link previews issue GETs and must not wake the server |
+| Wake not whitelist-gated | Server-list pings carry no identity; idle shutdown bounds the cost of unwanted wakes |
 
 ---
 
@@ -182,6 +296,13 @@ The allocation ID is a stack output (`EipAllocationId`).
 
 The Elastic IP is the dominant cost at low usage (20 hrs/month = ~$3.65 of the total).
 It costs $0.005/hr whether the instance is running or stopped.
+
+With idle shutdown, EC2 hours track actual play time plus about 10 minutes per
+session, rather than however long the instance is left running. The login page is
+effectively free: a few Lambda invocations a month, well inside the free tier.
+DNS wake (optional) adds about
+$0.50/month for the Route 53 hosted zone (if you don't already have one) and a
+negligible amount for query logs and Lambda invocations.
 
 > These are estimates. Actual costs depend on player count, world size, and data transfer.
 > The AWS Budget resource in the stack sends an email alert at 80% and 100% of the

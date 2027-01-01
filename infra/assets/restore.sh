@@ -111,6 +111,13 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   echo "=== DRY-RUN mode - no changes will be made ==="
 fi
 
+# ---- Guard: version upgrade in progress ----------------------------------------
+# mc-update.sh may be about to confirm or roll back the world; don't race it.
+if [[ -f "${MINECRAFT_DIR}/.update/in-progress" ]]; then
+  log "ERROR: a Minecraft upgrade is in progress - try again in a few minutes"
+  exit 1
+fi
+
 # ---- Select backup -----------------------------------------------------------
 if [[ -z "${BACKUP_KEY}" ]]; then
   log "Listing available backups in s3://${BUCKET}/ ..."

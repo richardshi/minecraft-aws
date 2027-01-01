@@ -80,6 +80,89 @@ The role has **no** `ec2:AttachVolume`, `ec2:DetachVolume`, or any other EC2 con
 permissions. EBS attachment is managed by CloudFormation at deploy time via
 `CfnVolumeAttachment`.
 
+### Idle Shutdown
+
+Idle shutdown adds no permissions to the instance role. `idle-check.sh` stops the
+instance from inside the OS with `systemctl poweroff`, and
+`instanceInitiatedShutdownBehavior=stop` turns that into an EC2 stop.
+`mc-player-count` only talks to the Minecraft server on `127.0.0.1`.
+
+### Automatic Version Upgrades
+
+Automatic upgrades (off by default) add no permissions to the instance role. When they
+are on, the instance installs new Mojang releases that nobody has reviewed. `mc-update.sh`
+only downloads over HTTPS from `*.mojang.com` and checks the SHA1 from Mojang's manifest.
+That protects against corruption, not against a compromise of Mojang itself. The server
+still runs as the unprivileged `minecraft` user. New versions are installed under the
+EULA acceptance given at deploy time.
+
+---
+
+## Login Page (public Lambda function URL)
+
+The login page is the one internet-facing endpoint besides the game itself. It is a Lambda
+function URL with auth type `NONE`, so the function's own login is the access control:
+
+- **Passwords are generated** by `scripts/players.sh` (16 random characters, about 79
+  bits), so guessing one online isn't feasible and no lockout is needed. Players can't
+  choose their own, which also keeps reused passwords out.
+- **Only salted scrypt hashes are stored**, one SSM SecureString per player under
+  `/minecraft/players/`. They are not in source, config, the template, or the Lambda's
+  environment.
+- **Sessions** are signed cookies, valid for 30 days (`__Host-`, `Secure`, `HttpOnly`,
+  `SameSite=Lax`). The signing key is the player's own hash, so `reset` and `remove` end
+  that player's sessions within a minute.
+- Unknown names and wrong passwords get the same answer after the same work. Failed
+  logins are logged (`LOGIN_DENIED`, with source IP) without anything that was typed.
+- Forms sent from other sites are refused (`Origin` check and `SameSite`).
+- `GET` never changes state, so link previews in chat apps can't start the server.
+- Responses send `no-store`, `noindex` and a restrictive Content-Security-Policy.
+- The public invoke permissions are limited to `lambda:InvokeFunctionUrl` and to
+  `lambda:InvokeFunction` with `InvokedViaFunctionUrl`. The function can't be invoked
+  directly.
+
+The Lambda role:
+
+| Scope | Actions | Resource |
+|---|---|---|
+| EC2 | `ec2:DescribeInstances` | `*` (the action does not support resource-level scoping) |
+| EC2 | `ec2:StartInstances` | this instance's ARN only |
+| SSM | `ssm:GetParameter` | `parameter/minecraft/players/*` only |
+| CloudWatch Logs | Basic Lambda execution | its own log group |
+
+**Accepted risk:** anyone with a player's password can start the instance. That gives them
+no access to the game (the whitelist and `online-mode` still apply) or to AWS, and idle
+shutdown bounds the cost of each start. Requests to the public page also run the Lambda;
+there is no rate limit, and the AWS Budget alert covers unexpected cost.
+
+---
+
+## DNS Wake Lambda (MinecraftWakeStack)
+
+When DNS wake is enabled, a separate Lambda role in us-east-1 has:
+
+| Scope | Actions | Resource / condition |
+|---|---|---|
+| EC2 | `ec2:DescribeInstances` | `*` (the action does not support resource-level scoping) |
+| EC2 | `ec2:StartInstances` | `arn:aws:ec2:<region>:<account>:instance/*` **only if** tagged `minecraft:wake-target=<MinecraftStack name>` |
+| CloudWatch Logs | Basic Lambda execution | its own log group, `/minecraft/wake` |
+
+It cannot stop, terminate, or modify instances, or touch volumes. Starting the instance
+with its encrypted data volume uses the AWS-managed `aws/ebs` key, whose key policy
+already allows use through EC2 by principals in the account.
+
+Route 53 writes query logs through a CloudWatch Logs resource policy scoped to the
+`route53.amazonaws.com` principal, with `aws:SourceAccount` and `aws:SourceArn`
+(this hosted zone) conditions. The custom resource that enables query logging may only
+call `route53:CreateQueryLoggingConfig` on this hosted zone and
+`route53:DeleteQueryLoggingConfig`.
+
+**Accepted risk:** anyone who looks up the server's hostname can start the instance,
+because a DNS query (and a Minecraft server-list ping) carries no player identity.
+That gives them no access: the security group, `online-mode`, and the whitelist are
+unchanged. The cost of each unwanted start is bounded by idle shutdown, and the
+monthly budget alert still applies.
+
 ---
 
 ## EBS Encryption

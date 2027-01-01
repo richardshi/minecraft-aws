@@ -186,6 +186,33 @@ Run `npm run deploy:all -- --help` (or read
 On success, stack outputs (instance ID, Elastic IP, bucket names, etc.) are
 written to `infra/minecraft-outputs.json`.
 
+### Login page (let players start the server)
+
+`MinecraftStack` includes a web page where players log in and press **Start**. Add each
+player once, from `infra/`:
+
+```bash
+scripts/players.sh add <name> --profile <your-profile>
+```
+
+It prints the page's address and a generated password to send to that player. See
+[docs/operations.md](docs/operations.md#login-page).
+
+### Optional: auto-start on DNS lookup (needs a domain)
+
+If `dnsHostname` and `hostedZoneId` are set, the app also defines
+`MinecraftWakeStack` in us-east-1. It starts the stopped server when a player
+refreshes their server list. It's a one-time deploy, done with plain `cdk deploy`
+(not `deploy:all`):
+
+```bash
+npx cdk bootstrap aws://<account-id>/us-east-1 --profile <your-profile>
+npx cdk diff MinecraftWakeStack --profile <your-profile>
+npx cdk deploy MinecraftWakeStack --profile <your-profile>
+```
+
+See [docs/operations.md](docs/operations.md#idle-shutdown-and-auto-start).
+
 ## Operate the server
 
 The `infra/scripts/` helpers resolve the instance ID from
@@ -198,6 +225,11 @@ bash scripts/ec2-status.sh     # current instance state
 bash scripts/ec2-start.sh      # start - Minecraft starts automatically via systemd
 bash scripts/ec2-stop.sh       # stop - world is flushed and saved before shutdown
 ```
+
+The instance also stops itself after 10 minutes with no players online
+(`idleShutdownMinutes`; a final backup is taken first). See
+[docs/operations.md](docs/operations.md#idle-shutdown-and-auto-start) to pause it
+for maintenance.
 
 Connect for administration (whitelist, console commands, logs) via SSM - no SSH:
 

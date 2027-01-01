@@ -68,7 +68,7 @@ case "\$1 \$2" in
     exit 0
     ;;
   "s3api head-object")
-    KEY=\$(echo "\$@" | grep -o -- '--key [^ ]*' | awk '{print \$2}')
+    KEY=\$(basename "\$(echo "\$@" | grep -o -- '--key [^ ]*' | awk '{print \$2}')")
     override=\${AWS_HEAD_OBJECT_SIZE:-}
     if [[ -n "\${override}" ]]; then
       echo "\${override}"
@@ -456,4 +456,24 @@ create_mock_backups() {
   grep -q "another backup is already running" "${BACKUP_LOG}"
 
   exec 9>&-
+}
+
+# ---------------------------------------------------------------------------
+# 8. Offline mode (pre-upgrade backups from mc-update.sh)
+# ---------------------------------------------------------------------------
+
+@test "offline mode backs up a stopped server under its own prefix, without console commands" {
+  export BACKUP_OFFLINE=true BACKUP_PREFIX="pre-upgrade/minecraft-backup" SYSTEMCTL_IS_ACTIVE_EXIT=3
+  run_backup
+  [ "$status" -eq 0 ]
+  grep -q "s3 cp - s3://mock-bucket/pre-upgrade/minecraft-backup-" "${TEST_DIR}/aws-calls.log"
+  grep -q -- "--prefix pre-upgrade/minecraft-backup" "${TEST_DIR}/aws-calls.log"
+  [ ! -s "${TEST_DIR}/fifo-received.txt" ]
+}
+
+@test "offline mode refuses to run while the server is running" {
+  export BACKUP_OFFLINE=true
+  run_backup
+  [ "$status" -ne 0 ]
+  grep -q "BACKUP_FAILED: offline backup requested" "${BACKUP_LOG}"
 }

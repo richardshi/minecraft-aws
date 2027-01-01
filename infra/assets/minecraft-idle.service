@@ -1,0 +1,25 @@
+[Unit]
+Description=Stop the instance when no Minecraft players have been online for a while
+Documentation=file:///usr/local/bin/idle-check.sh
+After=minecraft.service
+
+[Service]
+Type=oneshot
+# Runs as root: it may call `systemctl poweroff` and start minecraft-backup.service.
+User=root
+
+# IDLE_SHUTDOWN_MINUTES comes from the env file (0 disables the check).
+EnvironmentFile=/opt/minecraft/minecraft-env
+
+# /run/minecraft-idle holds the last-active timestamp. Preserve it between
+# oneshot runs; it is still on tmpfs, so every boot starts a fresh idle clock.
+RuntimeDirectory=minecraft-idle
+RuntimeDirectoryPreserve=yes
+
+ExecStart=/usr/local/bin/idle-check.sh
+
+# Long enough for the final backup (minecraft-backup.service allows 600s).
+TimeoutStartSec=900
+
+StandardOutput=append:/var/log/minecraft/idle.log
+StandardError=append:/var/log/minecraft/idle.log

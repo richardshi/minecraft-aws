@@ -72,7 +72,12 @@ INFO: minecraft.service is not active - skipping backup
 ```
 
 A CloudWatch alarm (`MinecraftBackupFailure`) triggers when a `BACKUP_FAILED` line
-appears in the backup log group.
+appears in the backup log group, and emails the address in
+`/minecraft/budget-alert-email` once its AWS confirmation link has been clicked.
+
+Automatic version upgrades take an extra backup first, under the `pre-upgrade/` prefix.
+The last 3 are kept, separately from the regular backups. `restore.sh` doesn't list
+them; pass one with `--backup-key pre-upgrade/minecraft-backup-<timestamp>.tar.gz`.
 
 ---
 

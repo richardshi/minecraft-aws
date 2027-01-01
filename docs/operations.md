@@ -43,6 +43,10 @@ aws cloudformation describe-stacks \
 
 ## Starting the Server
 
+Players can start the server themselves with the [login page](#login-page). If DNS wake
+is enabled, refreshing their multiplayer server list also starts it. To start it
+manually:
+
 ```bash
 # Start the EC2 instance
 aws ec2 start-instances --instance-ids <InstanceId>
@@ -66,7 +70,8 @@ The Minecraft connection address is: `<ElasticIpAddress>:25565`
 
 ## Stopping the Server
 
-Before stopping the EC2 instance, the systemd unit's `ExecStop` sends `save-all flush`
+With idle shutdown enabled (the default), the instance stops itself 10 minutes after the
+last player leaves, so manual stops are optional. Before stopping the EC2 instance, the systemd unit's `ExecStop` sends `save-all flush`
 then `stop` to the Minecraft server via the FIFO console, and waits up to 90 seconds
 for a clean exit. The world is saved before the instance powers off.
 
@@ -121,6 +126,7 @@ findmnt /opt/minecraft                     # Must show the EBS volume UUID mount
 systemctl status minecraft.service         # Must show: active (running)
 systemctl status amazon-cloudwatch-agent   # Must show: active (running)
 systemctl status minecraft-backup.timer    # Must show: active (waiting)
+systemctl status minecraft-idle.timer      # Must show: active (waiting)
 tail -20 /var/log/minecraft/server.log     # Must show server startup messages
 ```
 
@@ -128,6 +134,132 @@ If the bootstrap marker is missing, check the user-data log:
 
 ```bash
 cat /var/log/user-data.log
+```
+
+---
+
+## Idle Shutdown and Auto-Start
+
+### Idle shutdown
+
+Every minute, `minecraft-idle.timer` checks how many players are online. After
+`idleShutdownMinutes` (default 10, set in `infra/config/server-config.ts`) with nobody
+online, the instance takes one final backup to S3 and then stops. Every boot starts a
+fresh 10-minute grace period.
+
+Idle shutdown never acts while `minecraft.service` is stopped (for example during
+`restore.sh`). For any other maintenance where the server must stay up with nobody
+online, pause it explicitly:
+
+```bash
+# Pause idle shutdown (survives reboots - it lives on the data volume)
+sudo touch /opt/minecraft/.no-idle-shutdown
+
+# Resume
+sudo rm /opt/minecraft/.no-idle-shutdown
+
+# Or stop the timer until the next boot
+sudo systemctl stop minecraft-idle.timer
+```
+
+> Remember to remove `.no-idle-shutdown` when you're done. While it exists, the
+> instance runs until it is stopped by hand.
+
+Check what it's doing:
+
+```bash
+systemctl list-timers minecraft-idle.timer
+tail -f /var/log/minecraft/idle.log     # IDLE_SHUTDOWN lines mark auto-stops
+mc-player-count                         # current players online, as idle-check sees it
+```
+
+### Login page
+
+A web page where players log in, see the server's status and press **Start**. No domain is
+needed. It's part of `MinecraftStack` (`wakeLinkEnabled`, on by default), and its address
+is the `LoginPageUrl` stack output.
+
+**Manage players** (from `infra/` on your local machine; no deploy needed):
+
+```bash
+scripts/players.sh add alex       # prints the page address and a generated password
+scripts/players.sh reset alex     # new password; logs alex out everywhere
+scripts/players.sh remove alex    # alex can't log in, and is logged out within a minute
+scripts/players.sh list
+```
+
+Send each player their password privately. It is shown only once; if it's lost, use
+`reset`. Until you add someone, nobody can log in.
+
+These logins only control who can see the status and start the server. Who can join the
+game is still decided by the [whitelist](#managing-the-whitelist), so new players need
+both.
+
+**Player instructions:**
+
+1. Open the page and log in with the name and password you were sent. You stay logged in
+   for 30 days.
+2. If the server is **Asleep**, press **Start**.
+3. Wait about 2 minutes. The page updates itself until it says **Online** and shows which
+   Minecraft version to use. Then join as usual.
+
+Opening the page never starts the server, so pasting the address in a chat is safe.
+
+**Check what it's doing:**
+
+```bash
+# SERVER_START = started, and by whom; SERVER_START_SKIPPED = already up;
+# LOGIN_OK / LOGIN_DENIED = login attempts
+aws logs tail "$(aws cloudformation describe-stack-resources --stack-name MinecraftStack \
+  --query "StackResources[?starts_with(LogicalResourceId, 'WakeLinkLogGroup')].PhysicalResourceId" \
+  --output text)" --follow --region us-west-2
+```
+
+**Moving from the old wake link:** links with `?key=` no longer start anything; they open
+the login form. If you created the token, delete it:
+`aws ssm delete-parameter --name /minecraft/wake-link-token`.
+
+To turn the page off entirely, set `wakeLinkEnabled: false` and redeploy.
+
+### DNS wake (auto-start, optional, needs a domain)
+
+When `dnsHostname` and `hostedZoneId` are set and `autoStartOnDnsLookup` is `true`,
+`cdk synth` also produces `MinecraftWakeStack` in **us-east-1**. Any DNS lookup of the
+hostname then starts the stopped instance. The Minecraft client does such a lookup
+every time it refreshes the server list.
+
+**Player instructions:**
+
+1. Add the server by **hostname** (e.g. `mc.example.com`), not by IP. Connecting by IP
+   still works, but does not wake the server.
+2. If the server shows as offline, it's starting. Wait about 2 minutes and refresh
+   again.
+3. Join once it shows as online.
+
+**One-time setup (operator, after review):**
+
+```bash
+cd infra
+# CDK must be bootstrapped in us-east-1 as well as the main region
+npx cdk bootstrap aws://<account-id>/us-east-1 --profile <your-profile>
+
+npx cdk diff MinecraftWakeStack --profile <your-profile>
+npx cdk deploy MinecraftWakeStack --profile <your-profile>
+```
+
+Deploy the wake stack with plain `cdk deploy`, not `npm run deploy:all`. That wrapper
+is built for `MinecraftStack`: it checks the Elastic IP output and writes
+`minecraft-outputs.json`. The wake stack doesn't need redeploying when the instance is
+replaced, because it finds the instance by tag.
+
+The hosted zone must not already have a query logging configuration (Route 53 allows
+one per zone). If it does, the deploy fails and rolls back cleanly.
+
+**Check what it's doing:**
+
+```bash
+# WAKE_TRIGGERED = started the instance; WAKE_SKIPPED = already running/starting, etc.
+aws logs tail /minecraft/wake --follow --region us-east-1
 ```
 
 ---
@@ -192,6 +324,9 @@ tail -f /var/log/minecraft/server.log
 # Backup log
 tail -f /var/log/minecraft/backup.log
 
+# Idle-shutdown log
+tail -f /var/log/minecraft/idle.log
+
 # User-data bootstrap log
 cat /var/log/user-data.log
 ```
@@ -204,6 +339,12 @@ aws logs tail /minecraft/server --follow --region us-west-2
 
 # Tail backup logs
 aws logs tail /minecraft/backup --follow --region us-west-2
+
+# Idle-shutdown log (stream <instance-id>-idle in /minecraft/server)
+aws logs tail /minecraft/server --log-stream-name-prefix i- --filter-pattern IDLE_SHUTDOWN --region us-west-2
+
+# DNS wake decisions (us-east-1)
+aws logs tail /minecraft/wake --follow --region us-east-1
 
 # Search for backup failures in the last 24 hours
 aws logs filter-log-events \
@@ -235,8 +376,37 @@ tail -20 /var/log/minecraft/backup.log
 
 ## Upgrading the Minecraft Version
 
-Players can only join when their client version matches the server. To upgrade the
-server, run this from `infra/` on your local machine:
+Players can only join when their client version matches the server.
+
+### Automatic upgrades
+
+With `autoUpgradeEnabled: true` in `infra/config/server-config.ts` (off by default), the
+server checks for a new official release at every boot and upgrades before Minecraft
+starts. It backs up first, and goes back to the old version if the new one doesn't
+start. `minecraftVersion` is then only the minimum version. See
+[auto-upgrade-plan.md](auto-upgrade-plan.md) for how it works.
+
+```bash
+sudo mc-update.sh --check                     # installed vs latest; changes nothing
+tail -50 /var/log/minecraft/upgrade.log       # also in CloudWatch: /minecraft/upgrade
+sudo touch /opt/minecraft/.no-auto-upgrade    # pause
+sudo rm /opt/minecraft/.no-auto-upgrade       # resume
+sudo mc-update.sh --rollback                  # go back to the pre-upgrade copy
+sudo rm /opt/minecraft/.update/failed-version # retry a version that was rolled back
+```
+
+`--rollback` removes everything played since the upgrade from the live world. The
+replaced world is kept in `/opt/minecraft/.update/failed/` until the next upgrade.
+If `minecraftVersion` in config is the version you rolled back from, lower it too, or the
+next deploy installs it again.
+
+If the upgrade or backup alarm fires, AWS emails the address in
+`/minecraft/budget-alert-email`. Click the confirmation link AWS sends after the first
+deploy, or no alerts arrive.
+
+### Manual upgrades
+
+To upgrade the server yourself, run this from `infra/` on your local machine:
 
 ```bash
 scripts/upgrade-minecraft-version.sh 26.4.1
@@ -273,8 +443,17 @@ grep 'Done (' /var/log/minecraft/server.log
 Commit the `server-config.ts` change.
 
 **Rollback:** you can't just set the version back, because the world has already
-been upgraded. Set `minecraftVersion` back, deploy, and then restore the pre-upgrade
-backup the script took (see `docs/backup-and-restore.md`).
+been upgraded, and `install.sh` never replaces a newer version with an older one. After
+a manual upgrade:
+
+1. On the instance, pause automatic upgrades and remove the version marker, which lets
+   `install.sh` install the older version:
+   ```bash
+   sudo touch /opt/minecraft/.no-auto-upgrade
+   sudo rm /opt/minecraft/.minecraft-version
+   ```
+2. Set `minecraftVersion` back and deploy.
+3. Restore the pre-upgrade backup the script took (see `docs/backup-and-restore.md`).
 
 ---
 
@@ -305,6 +484,10 @@ echo "${ASSET_HASH}  /tmp/bootstrap.zip" | sha256sum --check
 unzip -q /tmp/bootstrap.zip -d /tmp/bootstrap
 sudo /tmp/bootstrap/install.sh
 ```
+
+> `install.sh` rewrites `/opt/minecraft/minecraft-env` from its environment. Export
+> `IDLE_SHUTDOWN_MINUTES` (e.g. `10`) along with the other bootstrap variables before
+> re-running it. If it's missing, idle shutdown is written as `0` (disabled).
 
 ### Option B: Replace the EC2 Instance
 

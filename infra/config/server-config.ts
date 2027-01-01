@@ -22,7 +22,11 @@ export interface ServerConfig {
   /** EC2 instance type. t3.medium provides 4 GB RAM and is suitable for small groups. */
   instanceType: string;
 
-  /** Minecraft Java Edition version string, e.g. '26.1.2'. */
+  /**
+   * Minimum Minecraft Java Edition version, e.g. '26.1.2'. A new server starts
+   * with this version, and an older one is upgraded to it at deploy time. A
+   * newer installed version is kept, never downgraded.
+   */
   minecraftVersion: string;
 
   /** TCP port the Minecraft server listens on. Default is 25565. */
@@ -39,6 +43,36 @@ export interface ServerConfig {
 
   /** Number of hourly backups to retain. Oldest are pruned after a successful upload. */
   backupRetentionCount: number;
+
+  /**
+   * Stop the EC2 instance after this many minutes with no players online
+   * (a final backup is taken first). 0 disables idle shutdown.
+   */
+  idleShutdownMinutes: number;
+
+  /**
+   * At every boot, before Minecraft starts, upgrade to the latest official
+   * release. Backs up first, and rolls back if the new version doesn't start.
+   * See docs/auto-upgrade-plan.md.
+   */
+  autoUpgradeEnabled: boolean;
+
+  /**
+   * Deploy the login page: a public Lambda function URL where players log in,
+   * see the server's status and start it when it is stopped. Players are
+   * created by the operator with scripts/players.sh and stored hashed in SSM,
+   * never in source. Until one exists, nobody can log in.
+   */
+  wakeLinkEnabled: boolean;
+
+  /**
+   * Start the stopped instance when someone looks up dnsHostname (e.g. a
+   * player refreshing the multiplayer server list). Uses Route 53 query
+   * logging, so it only takes effect when dnsHostname and hostedZoneId are
+   * both set. Deploys a second small stack in us-east-1. Not limited to
+   * whitelisted players - see docs/requirements.md.
+   */
+  autoStartOnDnsLookup: boolean;
 
   /**
    * Must be set to true to deploy. Only change this after reading and accepting
@@ -83,6 +117,12 @@ export const defaultConfig: ServerConfig = {
   javaMemoryXms: '2G',
   javaMemoryXmx: '2G',
   backupRetentionCount: 5,
+  idleShutdownMinutes: 10,
+  // Off until mc-update.sh has been checked on the real instance (see the
+  // rollout steps in docs/auto-upgrade-plan.md).
+  autoUpgradeEnabled: false,
+  wakeLinkEnabled: true,
+  autoStartOnDnsLookup: true,
 
   // EULA: false is the safe repository default.
   // Enable only at deploy time via CDK_MINECRAFT_EULA_ACCEPTED=true

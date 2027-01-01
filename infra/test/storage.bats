@@ -398,3 +398,81 @@ set_device_serial() {
   [ "$status" -ne 0 ]
   grep -q "lsblk snapshot" <<< "$output"
 }
+
+# ---------------------------------------------------------------------------
+# Server JAR version: MINECRAFT_VERSION is a minimum (mc-update.sh may have
+# moved the server past it)
+# ---------------------------------------------------------------------------
+
+run_install_jar() { # run_install_jar MINECRAFT_VERSION
+  printf '/dev/nvme1n1 vol0123\n' > "${TEST_DIR}/lsblk-path-serial.txt"
+  printf 'ext4\n' > "${TEST_DIR}/blkid-type-nvme1n1.txt"
+  printf 'uuid-ext4\n' > "${TEST_DIR}/blkid-uuid-nvme1n1.txt"
+  export MOUNTPOINT_EXIT_CODE=0
+
+  # Mojang mock: every version's jar is the text "jar".
+  local sha1
+  sha1="$(printf 'jar\n' | sha1sum | cut -d' ' -f1)"
+  cat > "${BIN_DIR}/curl" <<MOCK
+#!/bin/bash
+url="\${@: -1}"
+case "\${url}" in
+  *version_manifest*) echo '{"versions":[{"id":"$1","url":"https://mojang/meta"}]}' ;;
+  *mojang/meta) echo '{"downloads":{"server":{"url":"https://mojang/jar","sha1":"${sha1}"}}}' ;;
+  *mojang/jar) echo jar > "\$3" ;;
+esac
+MOCK
+  printf '#!/bin/bash\necho inactive\nexit 3\n' > "${BIN_DIR}/systemctl"
+  chmod +x "${BIN_DIR}/curl" "${BIN_DIR}/systemctl"
+
+  run env PATH="${BIN_DIR}:${PATH}" TEST_DIR="${TEST_DIR}" \
+    MINECRAFT_DIR="${MINECRAFT_DIR}" MINECRAFT_USER="$(id -un)" LOG_DIR="${LOG_DIR}" \
+    FSTAB_FILE="${FSTAB_FILE}" RUN_DIR="${TEST_DIR}" \
+    SYS_BLOCK_ROOT="${SYS_BLOCK_ROOT}" DISK_BY_ID_ROOT="${DISK_BY_ID_ROOT}" \
+    UPGRADE_LOG="${LOG_DIR}/upgrade.log" SERVER_LOG="${LOG_DIR}/server.log" \
+    MINECRAFT_EULA_ACCEPTED=true MINECRAFT_VERSION="$1" EBS_VOLUME_ID=vol-0123 \
+    AWS_DEFAULT_REGION=us-west-2 EXIT_AFTER_JAR_SETUP=true \
+    bash "${INSTALL_SCRIPT}"
+}
+
+installed_jar() {
+  echo "$1" > "${MINECRAFT_DIR}/.minecraft-version"
+  echo "existing" > "${MINECRAFT_DIR}/server.jar"
+}
+
+@test "A newer installed version is never downgraded" {
+  installed_jar 26.10
+  run_install_jar 26.4.1
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MINECRAFT_DIR}/server.jar")" = "existing" ]
+  [ "$(cat "${MINECRAFT_DIR}/.minecraft-version")" = "26.10" ]
+}
+
+@test "An older installed version is upgraded to the minimum" {
+  installed_jar 26.4
+  run_install_jar 26.4.1
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MINECRAFT_DIR}/server.jar")" = "jar" ]
+  [ "$(cat "${MINECRAFT_DIR}/.minecraft-version")" = "26.4.1" ]
+}
+
+@test "The same version is not downloaded again" {
+  installed_jar 26.4.1
+  run_install_jar 26.4.1
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MINECRAFT_DIR}/server.jar")" = "existing" ]
+}
+
+@test "An empty volume gets the minimum version" {
+  run_install_jar 26.4.1
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MINECRAFT_DIR}/.minecraft-version")" = "26.4.1" ]
+}
+
+@test "Without a version marker the configured version is installed" {
+  installed_jar 26.10
+  rm "${MINECRAFT_DIR}/.minecraft-version"
+  run_install_jar 26.4.1
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MINECRAFT_DIR}/.minecraft-version")" = "26.4.1" ]
+}
