@@ -77,7 +77,7 @@ export interface ServerConfig {
 export const defaultConfig: ServerConfig = {
   region: 'us-west-2',
   instanceType: 't3.medium',
-  minecraftVersion: '26.4',
+  minecraftVersion: '26.4.1',
   minecraftPort: 25565,
   ebsVolumeSizeGb: 20,
   javaMemoryXms: '2G',
