@@ -58,11 +58,10 @@ export interface ServerConfig {
   autoUpgradeEnabled: boolean;
 
   /**
-   * Deploy the wake link: a public Lambda function URL that shows server
-   * status and starts the stopped instance when a player presses "Start".
-   * Requests must carry ?key=<token>, where the token is the SSM SecureString
-   * parameter /minecraft/wake-link-token (created by the operator - never in
-   * source). Until that parameter exists, every request is refused.
+   * Deploy the login page: a public Lambda function URL where players log in,
+   * see the server's status and start it when it is stopped. Players are
+   * created by the operator with scripts/players.sh and stored hashed in SSM,
+   * never in source. Until one exists, nobody can log in.
    */
   wakeLinkEnabled: boolean;
 

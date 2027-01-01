@@ -186,19 +186,17 @@ Run `npm run deploy:all -- --help` (or read
 On success, stack outputs (instance ID, Elastic IP, bucket names, etc.) are
 written to `infra/minecraft-outputs.json`.
 
-### Wake link (let players start the server)
+### Login page (let players start the server)
 
-`MinecraftStack` includes a secret HTTPS **wake link**: a status page with a
-**Start server** button. It needs a token in SSM, which you create once:
+`MinecraftStack` includes a web page where players log in and press **Start**. Add each
+player once, from `infra/`:
 
 ```bash
-aws ssm put-parameter --name /minecraft/wake-link-token \
-  --type SecureString --value "$(openssl rand -hex 16)" \
-  --profile <your-profile> --region us-west-2
+scripts/players.sh add <name> --profile <your-profile>
 ```
 
-Share `<WakeLinkUrl output>?key=<token>` with your players. See
-[docs/operations.md](docs/operations.md#wake-link) for details and token rotation.
+It prints the page's address and a generated password to send to that player. See
+[docs/operations.md](docs/operations.md#login-page).
 
 ### Optional: auto-start on DNS lookup (needs a domain)
 

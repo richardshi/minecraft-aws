@@ -5,7 +5,7 @@
 A single EC2 instance running Minecraft Java Edition on Amazon Linux 2023, with a
 persistent EBS data volume, hourly backups to S3, a static Elastic IP, and administration
 via AWS Systems Manager Session Manager. The instance stops itself after 10 minutes with
-no players online. Players start it again from a secret **wake link** (a Lambda function
+no players online. Players start it again from a **login page** (a Lambda function
 URL). If a Route 53 hostname is configured, it also starts when a player's client looks
 up that hostname. All infrastructure is defined in AWS CDK
 (TypeScript) under `infra/`.
@@ -79,20 +79,19 @@ Minecraft Clients                    Admin (SSM Session Manager)
             └─ Monthly threshold + email alert
 ```
 
-### Wake link flow (MinecraftStack)
+### Login page flow (MinecraftStack)
 
 ```
-Player opens https://<id>.lambda-url.us-west-2.on.aws/?key=<token>
+Player opens https://<id>.lambda-url.us-west-2.on.aws/
      |
      v
-Wake link Lambda (function URL, auth NONE, key checked against
-     |             SSM SecureString /minecraft/wake-link-token)
+Login page Lambda (function URL, auth NONE; players checked against
+     |             SSM SecureStrings /minecraft/players/<name>)
      |
-     ├─ GET  -> status page (asleep / starting / almost ready /
-     |           online with player count / shutting down)
-     |           never starts anything (safe for link previews)
-     └─ POST -> StartInstances if stopped -> 303 back to status page
-                (the page's "Start server" button)
+     ├─ GET          -> login form, or the server list with its status
+     |                  never starts anything (safe for link previews)
+     ├─ POST login   -> checks the password, sets a 30-day session cookie
+     └─ POST start   -> needs a session; StartInstances if stopped
 ```
 
 ### DNS wake flow (MinecraftWakeStack, us-east-1, optional)
@@ -210,23 +209,23 @@ doesn't. `minecraft.service` is only ordered after the first unit and doesn't re
 so a failed check never stops the server from starting. See
 [auto-upgrade-plan.md](auto-upgrade-plan.md).
 
-### Wake Link
+### Login Page
 
 A Lambda behind a public function URL (`Task 13` in `minecraft-stack.ts`, code in
-`infra/lambda/wake-link/index.py`):
+`infra/lambda/wake-link/index.py`). The names still say "wake link", which it replaced:
+renaming the constructs would change the page's address.
 
-- **Access:** the request must carry `?key=<token>`. The token is read at runtime from
-  the SSM SecureString `/minecraft/wake-link-token` (cached for 5 minutes) and compared
-  in constant time. There is no token in source or in the template. Until the
-  parameter exists, every request is refused.
-- **GET is read-only.** It reports the instance state and, when running, whether
-  Minecraft answers a Server List Ping on the public address (and how many players are
-  online). Chat apps fetch pasted links for previews, so GET must never start anything.
-- **POST starts.** The status page's **Start server** button POSTs, and the Lambda
-  starts the instance only if it is `stopped`, then answers `303` back to the GET page.
-- **Scope:** the Lambda can start only this instance (by ARN) and read only the token
-  parameter. The instance ID is wired in directly, so CloudFormation updates it when
-  the instance is replaced.
+- **Players:** created by the operator with `infra/scripts/players.sh`. Each is an SSM
+  SecureString holding a salted scrypt hash of a generated password.
+- **Sessions:** a cookie signed with the player's own hash, so there is no session store
+  and no extra secret, and changing or removing a player ends their sessions.
+- **GET is read-only.** It lists the servers with their state and, when running, asks
+  Minecraft for the player count and version (Server List Ping). Chat apps fetch pasted
+  links for previews, so GET must never start anything.
+- **Starting** needs a session, and only works on a `stopped` instance.
+- **Server list:** the `SERVERS` environment variable, with one entry today. Another
+  server would also need its instance added to the Lambda's `ec2:StartInstances` scope.
+- **Scope:** the Lambda can start only this instance (by ARN) and read only the players.
 
 ### DNS Wake (optional)
 
@@ -277,8 +276,8 @@ those lookups into a start:
 | Idle shutdown via OS poweroff | No EC2 permissions needed on the instance role; `ExecStop` saves the world |
 | SLP query for player count | TCP connection counting would mistake port scanners for players |
 | DNS query logging for wake | Only option that works with the instance stopped and nothing else always-on; costs cents |
-| Wake link as the default trigger | No domain needed; costs nothing; the same ~2 min wait as DNS wake |
-| Wake link starts only on POST | Chat-app link previews issue GETs and must not wake the server |
+| Login page as the default trigger | No domain needed; costs nothing; the same ~2 min wait as DNS wake |
+| Login page starts servers only on POST | Chat-app link previews issue GETs and must not wake the server |
 | Wake not whitelist-gated | Server-list pings carry no identity; idle shutdown bounds the cost of unwanted wakes |
 
 ---
@@ -299,7 +298,7 @@ The Elastic IP is the dominant cost at low usage (20 hrs/month = ~$3.65 of the t
 It costs $0.005/hr whether the instance is running or stopped.
 
 With idle shutdown, EC2 hours track actual play time plus about 10 minutes per
-session, rather than however long the instance is left running. The wake link is
+session, rather than however long the instance is left running. The login page is
 effectively free: a few Lambda invocations a month, well inside the free tier.
 DNS wake (optional) adds about
 $0.50/month for the Route 53 hosted zone (if you don't already have one) and a

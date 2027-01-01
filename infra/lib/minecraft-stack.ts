@@ -17,8 +17,8 @@ import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { ServerConfig } from '../config/server-config.js';
 
-/** SSM SecureString parameter holding the wake link's shared secret (operator-created). */
-export const WAKE_LINK_TOKEN_PARAMETER = '/minecraft/wake-link-token';
+/** SSM path holding one SecureString per login-page player (see scripts/players.sh). */
+export const PLAYERS_PREFIX = '/minecraft/players/';
 
 /** Tag on the EC2 instance that the DNS wake Lambda looks up and is scoped to. */
 export const WAKE_TARGET_TAG_KEY = 'minecraft:wake-target';
@@ -652,14 +652,14 @@ def handler(event, context):
     });
 
     // =========================================================================
-    // Task 13 - Wake link (start the server from a secret HTTPS link)
+    // Task 13 - Login page (players log in and start the server)
     // =========================================================================
 
-    // A public Lambda function URL. The secret is not in source or in the
-    // template: the function reads it at runtime from an operator-created SSM
-    // SecureString parameter, and refuses every request until it exists.
-    // GET only shows status; only POST (the page's "Start server" button)
-    // starts the instance, so chat-app link previews can't wake the server.
+    // A public Lambda function URL; the function itself checks logins. Players'
+    // password hashes are not in source or in the template: the operator creates
+    // them in SSM with scripts/players.sh, and nobody can log in until then.
+    // GET never starts anything, so chat-app link previews can't wake the server.
+    // The construct IDs still say "WakeLink": renaming them would change the URL.
     let wakeLinkUrl: lambda.FunctionUrl | undefined;
     if (config.wakeLinkEnabled) {
       const wakeLinkLogGroup = new logs.LogGroup(this, 'WakeLinkLogGroup', {
@@ -674,14 +674,18 @@ def handler(event, context):
           exclude: ['__pycache__', '*.pyc'],
         }),
         timeout: Duration.seconds(10),
-        memorySize: 128,
+        memorySize: 256, // also buys CPU: password hashing is slow on purpose
         logGroup: wakeLinkLogGroup,
-        description: 'Wake link: shows Minecraft server status and starts the stopped instance',
+        description: 'Login page: shows Minecraft server status and starts the stopped instance',
         environment: {
-          INSTANCE_ID: instance.instanceId,
-          SERVER_ADDRESS: config.dnsHostname && config.hostedZoneId ? config.dnsHostname : eip.ref,
-          SERVER_PORT: String(config.minecraftPort),
-          TOKEN_PARAMETER: WAKE_LINK_TOKEN_PARAMETER,
+          SERVERS: this.toJsonString([{
+            id: 'main',
+            name: 'Minecraft',
+            instanceId: instance.instanceId,
+            address: config.dnsHostname && config.hostedZoneId ? config.dnsHostname : eip.ref,
+            port: config.minecraftPort,
+          }]),
+          PLAYERS_PREFIX,
           IDLE_MINUTES: String(config.idleShutdownMinutes),
         },
       });
@@ -706,13 +710,13 @@ def handler(event, context):
       // SecureString with the AWS-managed aws/ssm key: its key policy already
       // allows decryption through SSM for principals in the account.
       wakeLinkFunction.addToRolePolicy(new iam.PolicyStatement({
-        sid: 'ReadWakeLinkToken',
+        sid: 'ReadPlayers',
         effect: iam.Effect.ALLOW,
         actions: ['ssm:GetParameter'],
         resources: [this.formatArn({
           service: 'ssm',
           resource: 'parameter',
-          resourceName: WAKE_LINK_TOKEN_PARAMETER.replace(/^\//, ''),
+          resourceName: `${PLAYERS_PREFIX.replace(/^\//, '')}*`,
         })],
       }));
 
@@ -768,11 +772,9 @@ def handler(event, context):
     });
 
     if (wakeLinkUrl) {
-      new CfnOutput(this, 'WakeLinkUrl', {
+      new CfnOutput(this, 'LoginPageUrl', {
         value: wakeLinkUrl.url,
-        description:
-          `Wake link base URL. Share as <url>?key=<token>, where the token is the ` +
-          `SSM SecureString ${WAKE_LINK_TOKEN_PARAMETER}`,
+        description: 'Login page for players. Add players with scripts/players.sh add <name>',
       });
     }
 

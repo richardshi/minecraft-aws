@@ -98,23 +98,25 @@ EULA acceptance given at deploy time.
 
 ---
 
-## Wake Link (public Lambda function URL)
+## Login Page (public Lambda function URL)
 
-The wake link is the one new internet-facing endpoint. It is a Lambda function URL
-with auth type `NONE`, so access control is the shared token:
+The login page is the one internet-facing endpoint besides the game itself. It is a Lambda
+function URL with auth type `NONE`, so the function's own login is the access control:
 
-- The token lives only in the SSM SecureString `/minecraft/wake-link-token`, created and
-  rotated by the operator. It is not in source, config, the template, or the Lambda's
-  environment. The Lambda reads it at runtime and compares it in constant time.
-- Missing parameter, a token under 16 characters, or a wrong key all get a 403. Denials
-  are logged (`WAKE_LINK_DENIED`, with source IP) without the supplied key.
-- Generate the token with `openssl rand -hex 16` (128 bits), so guessing it isn't
-  feasible.
-- The key is in the URL, so the responses send `Referrer-Policy: no-referrer`,
-  `Cache-Control: no-store` and `X-Robots-Tag: noindex`, plus a restrictive
-  Content-Security-Policy.
-- `GET` never changes state. Only `POST` (the **Start server** button) can start the
-  instance, so link previews in chat apps can't wake it.
+- **Passwords are generated** by `scripts/players.sh` (16 random characters, about 79
+  bits), so guessing one online isn't feasible and no lockout is needed. Players can't
+  choose their own, which also keeps reused passwords out.
+- **Only salted scrypt hashes are stored**, one SSM SecureString per player under
+  `/minecraft/players/`. They are not in source, config, the template, or the Lambda's
+  environment.
+- **Sessions** are signed cookies, valid for 30 days (`__Host-`, `Secure`, `HttpOnly`,
+  `SameSite=Lax`). The signing key is the player's own hash, so `reset` and `remove` end
+  that player's sessions within a minute.
+- Unknown names and wrong passwords get the same answer after the same work. Failed
+  logins are logged (`LOGIN_DENIED`, with source IP) without anything that was typed.
+- Forms sent from other sites are refused (`Origin` check and `SameSite`).
+- `GET` never changes state, so link previews in chat apps can't start the server.
+- Responses send `no-store`, `noindex` and a restrictive Content-Security-Policy.
 - The public invoke permissions are limited to `lambda:InvokeFunctionUrl` and to
   `lambda:InvokeFunction` with `InvokedViaFunctionUrl`. The function can't be invoked
   directly.
@@ -125,13 +127,13 @@ The Lambda role:
 |---|---|---|
 | EC2 | `ec2:DescribeInstances` | `*` (the action does not support resource-level scoping) |
 | EC2 | `ec2:StartInstances` | this instance's ARN only |
-| SSM | `ssm:GetParameter` | `parameter/minecraft/wake-link-token` only |
+| SSM | `ssm:GetParameter` | `parameter/minecraft/players/*` only |
 | CloudWatch Logs | Basic Lambda execution | its own log group |
 
-**Accepted risk:** anyone holding the link can start the instance. That gives them no
-access to the game (the whitelist and `online-mode` still apply) or to AWS. The cost of
-each start is bounded by idle shutdown. If the link leaks, overwrite the parameter
-with a new token; the old link stops working within 5 minutes.
+**Accepted risk:** anyone with a player's password can start the instance. That gives them
+no access to the game (the whitelist and `online-mode` still apply) or to AWS, and idle
+shutdown bounds the cost of each start. Requests to the public page also run the Lambda;
+there is no rate limit, and the AWS Budget alert covers unexpected cost.
 
 ---
 
