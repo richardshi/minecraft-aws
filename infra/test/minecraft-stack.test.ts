@@ -1,6 +1,6 @@
 import * as cdk from 'aws-cdk-lib/core';
 import { Template, Match } from 'aws-cdk-lib/assertions';
-import { MinecraftStack, WAKE_TARGET_TAG_KEY, WAKE_LINK_TOKEN_PARAMETER } from '../lib/minecraft-stack';
+import { MinecraftStack, WAKE_TARGET_TAG_KEY, PLAYERS_PREFIX } from '../lib/minecraft-stack';
 import { ServerConfig, defaultConfig } from '../config/server-config';
 
 // ---------------------------------------------------------------------------
@@ -547,10 +547,10 @@ describe('DNS record - disabled by default', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Task 13 - Wake link
+// Task 13 - Login page
 // ---------------------------------------------------------------------------
 
-describe('Wake link', () => {
+describe('Login page', () => {
   let template: Template;
   beforeAll(() => { template = makeStack(); });
 
@@ -567,7 +567,7 @@ describe('Wake link', () => {
 
   test('exposes a public function URL and outputs it', () => {
     template.hasResourceProperties('AWS::Lambda::Url', { AuthType: 'NONE' });
-    template.hasOutput('WakeLinkUrl', {});
+    template.hasOutput('LoginPageUrl', {});
   });
 
   test('public invoke permission is only granted via the function URL', () => {
@@ -581,25 +581,25 @@ describe('Wake link', () => {
     }
   });
 
-  test('passes instance, port, token parameter and idle minutes - never the token itself', () => {
-    const fns = Object.entries(template.findResources('AWS::Lambda::Function'))
-      .filter(([id]) => id.startsWith('WakeLinkFunction'));
-    expect(fns).toHaveLength(1);
-    const vars = fns[0][1].Properties.Environment.Variables;
-    expect(vars.INSTANCE_ID.Ref).toMatch(/^MinecraftInstance/);
-    expect(vars.SERVER_PORT).toBe(String(defaultConfig.minecraftPort));
-    expect(vars.TOKEN_PARAMETER).toBe(WAKE_LINK_TOKEN_PARAMETER);
+  const environmentOf = (t: Template) => Object.entries(t.findResources('AWS::Lambda::Function'))
+    .find(([id]) => id.startsWith('WakeLinkFunction'))![1].Properties.Environment.Variables;
+
+  test('lists the one server, and passes no secrets', () => {
+    const vars = environmentOf(template);
+    expect(Object.keys(vars).sort()).toEqual(['IDLE_MINUTES', 'PLAYERS_PREFIX', 'SERVERS']);
+    expect(vars.PLAYERS_PREFIX).toBe(PLAYERS_PREFIX);
     expect(vars.IDLE_MINUTES).toBe(String(defaultConfig.idleShutdownMinutes));
-    expect(Object.keys(vars).sort()).toEqual(
-      ['IDLE_MINUTES', 'INSTANCE_ID', 'SERVER_ADDRESS', 'SERVER_PORT', 'TOKEN_PARAMETER'],
-    );
+    const servers = JSON.stringify(vars.SERVERS);
+    expect(servers.match(/instanceId/g)).toHaveLength(1);
+    expect(servers).toMatch(/"Ref":"MinecraftInstance/);
+    expect(servers).toContain(`\\"port\\":${defaultConfig.minecraftPort}`);
   });
 
   test('shows the Elastic IP by default and the DNS name when configured', () => {
-    const address = (t: Template) => Object.entries(t.findResources('AWS::Lambda::Function'))
-      .find(([id]) => id.startsWith('WakeLinkFunction'))![1].Properties.Environment.Variables.SERVER_ADDRESS;
-    expect(address(template)).toEqual({ Ref: 'MinecraftEip' });
-    expect(address(makeStack({ dnsHostname: 'mc.example.com', hostedZoneId: 'Z1' }))).toBe('mc.example.com');
+    expect(JSON.stringify(environmentOf(template).SERVERS)).toContain('{"Ref":"MinecraftEip"}');
+    const dns = JSON.stringify(environmentOf(makeStack({ dnsHostname: 'mc.example.com', hostedZoneId: 'Z1' })).SERVERS);
+    expect(dns).toContain('mc.example.com');
+    expect(dns).not.toContain('MinecraftEip');
   });
 
   test('ec2:StartInstances is scoped to the Minecraft instance ARN only', () => {
@@ -610,10 +610,10 @@ describe('Wake link', () => {
     expect(resource).toMatch(/"Ref":"MinecraftInstance/);
   });
 
-  test('ssm:GetParameter is scoped to the wake-link token parameter only', () => {
+  test('ssm:GetParameter is scoped to the players path only', () => {
     const reads = wakeLinkStatements(template).filter(s => actionsOf(s).includes('ssm:GetParameter'));
     expect(reads).toHaveLength(1);
-    expect(JSON.stringify(reads[0].Resource)).toContain(`:parameter${WAKE_LINK_TOKEN_PARAMETER}"`);
+    expect(JSON.stringify(reads[0].Resource)).toContain(`:parameter${PLAYERS_PREFIX}*"`);
   });
 
   test('cannot stop, terminate, or move volumes, and has no other actions', () => {
@@ -624,7 +624,7 @@ describe('Wake link', () => {
   test('is not created when wakeLinkEnabled is false', () => {
     const t = makeStack({ wakeLinkEnabled: false });
     t.resourceCountIs('AWS::Lambda::Url', 0);
-    expect(Object.keys(t.findOutputs('WakeLinkUrl'))).toHaveLength(0);
+    expect(Object.keys(t.findOutputs('LoginPageUrl'))).toHaveLength(0);
   });
 });
 

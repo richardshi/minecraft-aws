@@ -2,6 +2,9 @@
 
 Status: **implemented, not yet deployed** (December 2026).
 
+> The wake link described here was later replaced by the login page. See
+> [operations.md](operations.md#login-page).
+
 ## Context
 
 The instance was once left running for several days with nobody playing. This plan

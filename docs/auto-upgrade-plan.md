@@ -122,8 +122,7 @@ What `apply` does next depends on how far the upgrade got:
 - **Release during a session:** nothing changes for people already playing. Someone
   whose client has already updated can't join until the server is next started.
 
-Optional: show the server's version on the wake-link page. The status query the page
-already makes returns it.
+The login page shows which version the running server uses.
 
 ## What changed
 

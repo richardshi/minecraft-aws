@@ -43,7 +43,7 @@ aws cloudformation describe-stacks \
 
 ## Starting the Server
 
-Players can start the server themselves with the [wake link](#wake-link). If DNS wake
+Players can start the server themselves with the [login page](#login-page). If DNS wake
 is enabled, refreshing their multiplayer server list also starts it. To start it
 manually:
 
@@ -173,61 +173,53 @@ tail -f /var/log/minecraft/idle.log     # IDLE_SHUTDOWN lines mark auto-stops
 mc-player-count                         # current players online, as idle-check sees it
 ```
 
-### Wake link
+### Login page
 
-A secret HTTPS link that shows the server's status and has a **Start server** button.
-No domain is needed. It's part of `MinecraftStack` (`wakeLinkEnabled`, on by default).
+A web page where players log in, see the server's status and press **Start**. No domain is
+needed. It's part of `MinecraftStack` (`wakeLinkEnabled`, on by default), and its address
+is the `LoginPageUrl` stack output.
 
-**One-time setup (operator, after review):**
+**Manage players** (from `infra/` on your local machine; no deploy needed):
 
 ```bash
-# 1. Create the token (128-bit random hex). Never commit it.
-aws ssm put-parameter --name /minecraft/wake-link-token \
-  --type SecureString --value "$(openssl rand -hex 16)" \
-  --profile <your-profile> --region us-west-2
-
-# 2. Get the link's base URL from the stack outputs
-aws cloudformation describe-stacks --stack-name MinecraftStack \
-  --query 'Stacks[0].Outputs[?OutputKey==`WakeLinkUrl`].OutputValue' \
-  --output text --profile <your-profile> --region us-west-2
-
-# 3. Read the token back to build the link: <WakeLinkUrl>?key=<token>
-aws ssm get-parameter --name /minecraft/wake-link-token --with-decryption \
-  --query Parameter.Value --output text --profile <your-profile> --region us-west-2
+scripts/players.sh add alex       # prints the page address and a generated password
+scripts/players.sh reset alex     # new password; logs alex out everywhere
+scripts/players.sh remove alex    # alex can't log in, and is logged out within a minute
+scripts/players.sh list
 ```
 
-The order doesn't matter: until the parameter exists, the link answers 403 to everyone.
+Send each player their password privately. It is shown only once; if it's lost, use
+`reset`. Until you add someone, nobody can log in.
+
+These logins only control who can see the status and start the server. Who can join the
+game is still decided by the [whitelist](#managing-the-whitelist), so new players need
+both.
 
 **Player instructions:**
 
-1. Open the link (bookmark it).
-2. If it says **Server is asleep**, press **Start server**.
-3. Wait about 2 minutes. Use **Check again** until it says **Server is online**, then
-   join by IP as usual.
+1. Open the page and log in with the name and password you were sent. You stay logged in
+   for 30 days.
+2. If the server is **Asleep**, press **Start**.
+3. Wait about 2 minutes. The page updates itself until it says **Online** and shows which
+   Minecraft version to use. Then join as usual.
 
-Opening the link only shows status. It starts nothing until someone presses the button,
-so pasting it in Discord or another chat won't wake the server.
-
-**Rotate the token** (for example, if the link was shared too widely):
-
-```bash
-aws ssm put-parameter --name /minecraft/wake-link-token --overwrite \
-  --type SecureString --value "$(openssl rand -hex 16)" \
-  --profile <your-profile> --region us-west-2
-```
-
-The old link stops working within 5 minutes. No redeploy is needed.
+Opening the page never starts the server, so pasting the address in a chat is safe.
 
 **Check what it's doing:**
 
 ```bash
-# WAKE_LINK_START = started; WAKE_LINK_SKIPPED = already up; WAKE_LINK_DENIED = bad key
+# SERVER_START = started, and by whom; SERVER_START_SKIPPED = already up;
+# LOGIN_OK / LOGIN_DENIED = login attempts
 aws logs tail "$(aws cloudformation describe-stack-resources --stack-name MinecraftStack \
   --query "StackResources[?starts_with(LogicalResourceId, 'WakeLinkLogGroup')].PhysicalResourceId" \
   --output text)" --follow --region us-west-2
 ```
 
-To turn the wake link off entirely, set `wakeLinkEnabled: false` and redeploy.
+**Moving from the old wake link:** links with `?key=` no longer start anything; they open
+the login form. If you created the token, delete it:
+`aws ssm delete-parameter --name /minecraft/wake-link-token`.
+
+To turn the page off entirely, set `wakeLinkEnabled: false` and redeploy.
 
 ### DNS wake (auto-start, optional, needs a domain)
 
